@@ -7,7 +7,7 @@ use crate::snapshot::{SnapshotLimits, parse_size};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -183,6 +183,7 @@ pub struct Policy {
     private_mode: bool,
     private_servers: Vec<String>,
     private_local: bool,
+    phone_listen: Option<String>,
 }
 
 impl Default for Policy {
@@ -198,6 +199,7 @@ impl Default for Policy {
             private_mode: false,
             private_servers: Vec::new(),
             private_local: true,
+            phone_listen: None,
         }
     }
 }
@@ -217,6 +219,7 @@ impl Policy {
             private_mode: false,
             private_servers: Vec::new(),
             private_local: true,
+            phone_listen: None,
         }
     }
 
@@ -258,6 +261,11 @@ impl Policy {
 
     pub fn private_local(&self) -> bool {
         self.private_local
+    }
+
+    /// Personal `[approvals] phone = "IP:port"` listen address, if set.
+    pub fn phone_listen(&self) -> Option<&str> {
+        self.phone_listen.as_deref()
     }
 
     /// Load defaults, then personal (may widen), then project (may only
@@ -344,6 +352,12 @@ impl Policy {
             return Err(err(
                 path,
                 "snapshot limits belong in guard.toml, not in a rule pack",
+            ));
+        }
+        if is_pack && cfg.approvals.is_some() {
+            return Err(err(
+                path,
+                "approval settings belong in guard.toml, not in a rule pack",
             ));
         }
         if let Some(net) = cfg.network {
@@ -474,6 +488,17 @@ impl Policy {
                 self.private_local = local;
             }
         }
+        if let Some(ap) = cfg.approvals
+            && let Some(phone) = ap.phone
+        {
+            let addr: SocketAddr = phone.trim().parse().map_err(|_| {
+                err(
+                    path,
+                    &format!("approvals.phone must be an IP:port address, got \"{phone}\""),
+                )
+            })?;
+            self.phone_listen = Some(addr.to_string());
+        }
         Ok(())
     }
 
@@ -500,6 +525,12 @@ impl Policy {
         path: &Path,
         is_pack: bool,
     ) -> Result<(), PolicyError> {
+        if cfg.approvals.is_some() {
+            return Err(err(
+                path,
+                "approvals belong in personal guard.toml; project rules cannot set them",
+            ));
+        }
         if is_pack && cfg.packs.is_some() {
             return Err(err(path, "a pack file cannot include packs"));
         }
@@ -513,6 +544,12 @@ impl Policy {
             return Err(err(
                 path,
                 "snapshot limits belong in guard.toml, not in a rule pack",
+            ));
+        }
+        if is_pack && cfg.approvals.is_some() {
+            return Err(err(
+                path,
+                "approval settings belong in guard.toml, not in a rule pack",
             ));
         }
         if let Some(net) = cfg.network {
@@ -867,6 +904,14 @@ struct ConfigFile {
     secrets: Option<BTreeMap<String, SecretSection>>,
     #[serde(default)]
     private: Option<PrivateSection>,
+    #[serde(default)]
+    approvals: Option<ApprovalsSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApprovalsSection {
+    #[serde(default)]
+    phone: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1593,5 +1638,40 @@ mod tests {
         std::fs::write(&personal, "packs = [\"rust\"]\n").unwrap();
         let p = Policy::load(Some(&personal), Some(&project)).unwrap();
         assert_eq!(p.decide_network("docs.rs").verdict, Verdict::Allow);
+    }
+
+    #[test]
+    fn phone_approvals_are_personal_only_and_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("home/guard.toml");
+        let project = dir.path().join("proj/guard.toml");
+        std::fs::create_dir_all(personal.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::fs::write(&personal, "[approvals]\nphone = \"0.0.0.0:8787\"\n").unwrap();
+        let p = Policy::load(Some(&personal), None).unwrap();
+        assert_eq!(p.phone_listen(), Some("0.0.0.0:8787"));
+
+        // Invalid listen address fails closed.
+        std::fs::write(&personal, "[approvals]\nphone = \"example.org:8787\"\n").unwrap();
+        assert!(Policy::load(Some(&personal), None).is_err());
+        std::fs::write(&personal, "[approvals]\nphone = \"nope\"\n").unwrap();
+        assert!(Policy::load(Some(&personal), None).is_err());
+
+        // Project rules cannot route approvals; packs cannot either.
+        std::fs::write(&personal, "").unwrap();
+        std::fs::write(&project, "[approvals]\nphone = \"0.0.0.0:8787\"\n").unwrap();
+        let e = Policy::load(Some(&personal), Some(&project)).unwrap_err();
+        assert!(e.0.contains("approvals belong in personal"), "{}", e.0);
+
+        let packs = dir.path().join("home/.config/guard/packs");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::write(
+            packs.join("bad.toml"),
+            "[approvals]\nphone = \"127.0.0.1:8787\"\n",
+        )
+        .unwrap();
+        std::fs::write(&personal, "packs = [\"bad\"]\n").unwrap();
+        let e = Policy::load(Some(&personal), None).unwrap_err();
+        assert!(e.0.contains("not in a rule pack"), "{}", e.0);
     }
 }

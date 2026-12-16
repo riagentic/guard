@@ -138,7 +138,7 @@ Pure functions are tested without a box; the box itself is tested with real atta
 ## Not in step 1
 
 Undo (step 3) · `guard test` beyond the box attacks (step 4) · secrets swap and TLS opening (step 5) · questions,
-taint and MCP pinning (step 6) · window, tray, phone (step 8).
+taint and MCP pinning (step 6) · window, tray, phone (step 8; phone approvals done).
 
 ## Decide before day 1
 
@@ -386,4 +386,24 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
     with mock model: write_file/run_command/read_file then final answer, private mode local
     model allowed, cloud AI `api.openai.com` blocked, risky `docker run x` denied via approval
     and recorded, `guard undo` removed the written file, no taint event from model host.
-  - Still open in step 8: window and tray, phone approvals, macOS.
+  - Still open in step 8: window and tray, macOS.
+
+- **Phone approvals (done 2026-12-16)**:
+  - `crates/guard-core/src/phone.rs`: `PhoneApprover` serves a small HTTPS page while a session
+    runs when personal `~/guard.toml` has `[approvals] phone = "IP:port"` (validated literal
+    `SocketAddr`; project rules and packs are refused). `guard run` and `guard agent` print the
+    URL and an 8-character login code; the page shows the waiting question with Allow once /
+    Always for this project / Never (tainted questions hide Always), plus the three-yes rule
+    confirmation; timeout or no answer maps to Never.
+  - Security: per-run self-signed certificate (rcgen + rustls), HttpOnly SameSite=Strict session
+    cookie, per-question form ID, failed-login rate limit (5 tries / 30 s block), `no-store` and
+    strict CSP/headers, request size limits, 32-connection cap, fail-closed on random/listen
+    errors; server stops when the session ends.
+  - Tests: `phone.rs` unit/e2e tests over real TLS (login, wrong code, unauthorized answer,
+    question/answer round trip, replay 409, timeout/stop Never, confirm/always, taint hides
+    Always, login rate limit, parser/escape helpers) and policy tests for personal-only
+    validation; workspace **75 passed**; clippy `-D warnings` + fmt clean. Manual end-to-end with
+    the real binary: phone page shown on a guarded inner `/usr/bin/docker run x` question,
+    answered once over HTTPS, `guard log` records `ask:command` decision allow with rule
+    `approval:command` and answer `once`.
+  - Still open in step 8: window and tray, macOS.

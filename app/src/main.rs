@@ -140,6 +140,19 @@ fn cli(
     }
 }
 
+fn approver_for(
+    policy: &Policy,
+) -> Result<std::sync::Arc<dyn guard_core::approval::Approver>, (u8, String)> {
+    if let Some(listen) = policy.phone_listen() {
+        let phone = guard_core::phone::PhoneApprover::start(listen)
+            .map_err(|e| (1, format!("guard: phone approvals (fail closed): {e}")))?;
+        eprintln!("{}", phone.banner());
+        Ok(std::sync::Arc::new(phone))
+    } else {
+        Ok(std::sync::Arc::new(guard_core::approval::AutoApprover))
+    }
+}
+
 fn cmd_agent(
     cfg: &aio::config::Config,
     dirs: &aio::paths::AppDirs,
@@ -187,13 +200,14 @@ fn cmd_agent(
         "--".into(),
         parsed.task.clone(),
     ];
+    let approver = approver_for(&policy)?;
     let opts = RunOptions {
         home,
         project,
         agent,
         snapshot_root: Some(dirs.data.join("snapshots")),
         approvals_root: Some(dirs.data.join("approvals")),
-        approver: std::sync::Arc::new(guard_core::approval::AutoApprover),
+        approver,
         trusted_hosts: vec![host],
     };
     match run::execute(&exe, &opts, &policy, &mut rec) {
@@ -242,13 +256,14 @@ fn cmd_run(
 
     let exe =
         std::env::current_exe().map_err(|e| (1, format!("guard: cannot find own binary: {e}")))?;
+    let approver = approver_for(&policy)?;
     let opts = RunOptions {
         home,
         project,
         agent: rest.to_vec(),
         snapshot_root: Some(dirs.data.join("snapshots")),
         approvals_root: Some(dirs.data.join("approvals")),
-        approver: std::sync::Arc::new(guard_core::approval::AutoApprover),
+        approver,
         trusted_hosts: Vec::new(),
     };
     match run::execute(&exe, &opts, &policy, &mut rec) {

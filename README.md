@@ -134,8 +134,8 @@ scripts/bench.sh target/release/guard     # slowdown only
   open a question showing the real action, a risk label, where it happens and how much it does
   (not the agent's description). Answers are **once**, **always for this project** or **never**;
   guard asks in the terminal (`/dev/tty`) when there is one, otherwise in a desktop dialog
-  (`zenity`); no terminal, no desktop, EOF or ten minutes without an answer means **never**
-  (fail closed). After three
+  (`zenity`), or on a phone when `[approvals] phone` is configured; no terminal, no desktop, EOF
+  or ten minutes without an answer means **never** (fail closed). After three
   similar yes answers guard offers a rule and only saves it if the user confirms. Rules are exact
   actions (method + host + path hash for HTTP, host:port for CONNECT, full argv for commands) and
   live per project under guard's data folder (`approvals/<project-key>.json`, `0700`/`0600`), not
@@ -238,9 +238,12 @@ guard agent --url http://127.0.0.1:8080/v1 --model qwen --max-steps 16 "fix the 
   connection, request body up to 16 MiB); streaming responses pass through.
 - Secrets at rest use guard's encrypted file, not the desktop OS keyring (the key file is
   `~/.config/guard/secrets.key`, `0600`); boxed agents cannot read either file.
-- Questions ask in the terminal (`/dev/tty`) or, with no terminal, in a desktop `zenity` dialog
-  (needs `DISPLAY`/WAYLAND and zenity installed). No terminal and no desktop dialog means the
-  answer is **never**; approvals from the aio-rs window/tray and phone are still step 8.
+- Questions ask in the terminal (`/dev/tty`), with no terminal in a desktop `zenity` dialog
+  (needs `DISPLAY`/WAYLAND and zenity installed), or on the phone page when `[approvals] phone`
+  is set in personal `~/guard.toml`. No terminal, no desktop dialog and no phone answer means the
+  answer is **never**. The phone page uses a per-run self-signed HTTPS certificate (browser
+  warning) and an 8-character login code; keep the phone and computer on a trusted network (or
+  use localhost). Approvals from the aio-rs window/tray are still step 8.
 - Run-later/protected project files remain hard read-only inside the box: changes are blocked
   rather than approvable. Approval covers network asks, tainted sends and risky commands; the
   command gate reads argv through seccomp user notification while the box walls (mounts,
@@ -258,7 +261,7 @@ guard agent --url http://127.0.0.1:8080/v1 --model qwen --max-steps 16 "fix the 
 - The agent's own sandbox must be off inside guard. Nested `bwrap` fails by design
   (`setting up uid map: Permission denied` because Landlock blocks `/proc/self/uid_map`). For
   Claude Code set `"sandbox": {"enabled": false}` in settings; OpenCode has no separate sandbox.
-- Linux only in v1; macOS, Windows/WSL, window/tray and phone approvals are still step 8.
+- Linux only in v1; macOS, Windows/WSL and window/tray are still step 8.
 - `guard agent` is deliberately small (a tool loop, not a second Claude Code); it needs a
   local OpenAI-compatible model server and `curl` inside the box.
 
@@ -346,6 +349,24 @@ providers. Everything else is blocked until listed, e.g.:
 allow = ["example.org"]
 ```
 
+### Phone approvals
+
+Personal `~/guard.toml` only (project rules and packs cannot set it):
+
+```toml
+[approvals]
+phone = "0.0.0.0:8787"   # or a LAN IP / localhost; port 0 picks a free port
+```
+
+`guard run` and `guard agent` then start a small HTTPS approval page on that address and print
+the URL and an 8-character login code in the terminal. Open the URL on the phone (the page uses
+a per-run self-signed certificate: accept the browser warning), sign in with the code, and answer
+each waiting question with Allow once / Always for this project / Never. Tainted questions show
+only Allow once / Never; the three-yes rule confirmation also appears on the phone. Sessions use
+an HttpOnly SameSite=Strict cookie, form IDs are per question, failed logins are rate-limited, the
+page stops when guard exits, and ten minutes without an answer is still Never. When configured,
+phone replaces the terminal/desktop question flow.
+
 ## `guard test [--box]` and `guard test --mcp`
 
 `guard test [--box]` runs deterministic tests in throwaway folders with fake secrets and a gate
@@ -406,7 +427,7 @@ scripts/bench.sh target/release/guard
 ```
 
 Layout: `crates/guard-core` is plain Rust (the small trusted part): `policy`, `boxargs`,
-`secret_paths`, `canary`, `secret_scan`, `secrets`, `approval`, `command`, `taint`, `mcp`,
+`secret_paths`, `canary`, `secret_scan`, `secrets`, `approval`, `phone`, `command`, `taint`, `mcp`,
 `proxy`, `relay`, `diff`, `snapshot`, `record`, `run`, `attacks`;
 `src/` is the aio-rs cell `session` and log formatting; `app/` is the launcher binary `guard`.
 `tests/attacks/` and `tests/normal/` hold the readable scripts and notes. `install.sh`,

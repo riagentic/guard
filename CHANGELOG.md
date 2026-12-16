@@ -17,6 +17,11 @@
   inside a normal guarded session (box, proxy, approvals, record, undo). Defaults to Ollama's
   `http://127.0.0.1:11434/v1`; configured model host is trusted for taint; private mode still
   blocks cloud AI. Normal task N33 covers the loop in `guard test --box` (now 36/36 + 33/33).
+- Phone approvals: personal `[approvals] phone = "0.0.0.0:8787"` in `~/guard.toml` makes
+  `guard run` and `guard agent` serve a small HTTPS approval page for the session, with an
+  8-character login code printed in the terminal, HttpOnly SameSite=Strict session cookie,
+  per-question form IDs, rate-limited logins, per-run self-signed certificate, and the same
+  10-minute timeout/never default. Project rules and packs cannot set it.
 
 ## 1.0.0 — 2026-12-16
 

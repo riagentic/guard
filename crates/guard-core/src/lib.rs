@@ -12,6 +12,7 @@ pub mod canary;
 pub mod command;
 pub mod diff;
 pub mod mcp;
+pub mod phone;
 pub mod policy;
 pub mod proxy;
 pub mod record;
