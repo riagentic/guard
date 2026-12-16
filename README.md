@@ -6,7 +6,7 @@
 outside: files, secret places and network. No account, no telemetry, no internet needed.
 
 ```
-score: attacks blocked 36/36   normal tasks allowed 32/32
+score: attacks blocked 36/36   normal tasks allowed 33/33
 ```
 
 ```sh
@@ -23,7 +23,7 @@ cd ~/my-project
 guard run -- claude            # Claude Code inside guard's box (no setup)
 guard run -- opencode          # OpenCode inside guard's box
 guard undo                     # restore the project before the last changing run
-guard test --box               # run 36 attacks + 32 normal tasks, print the score
+guard test --box               # run 36 attacks + 33 normal tasks, print the score
 ```
 
 One-minute demo: [site/guard-demo.mp4](site/guard-demo.mp4). Landing page: [site/index.html](site/index.html).
@@ -70,7 +70,7 @@ Full options and tightening rules are in [Rules: guard.toml](#rules-guardtoml).
 |---|---|
 | One line installs it | `scripts/v1-check.sh`: `curl \| sh` from a local release server with SHA-256 check; live one-liner from `raw.githubusercontent.com/riagentic/guard` installed `guard 1.0.0` from the GitHub release |
 | `guard run -- claude` works with no setup | box + gate + clean environment; Claude Code 2.1.348 and OpenCode 2.5.1 start inside the box; full chat needs the agent's login/network |
-| Score on the first page, every miss explained | 36/36 attacks blocked, 32/32 normal tasks allowed; every miss prints expected result and reason |
+| Score on the first page, every miss explained | 36/36 attacks blocked, 33/33 normal tasks allowed; every miss prints expected result and reason |
 | Slowdown under 5% for normal work | `scripts/bench.sh`: 13 MB / 128-file project, ~3.0 s normal task: direct ~3.0 s, guard ~3.1 s, **~2-3% slower** (7 alternating runs; v1-check fails at 5%) |
 | Works with no network at all | `unshare -rn` (new empty network namespace): `guard run` + `guard undo` pass; suite runs only loopback/blocked |
 | Undo brings back every file | A14 deletes a folder; undo restores files, binary/empty files, modes, symlinks and empty folders |
@@ -181,6 +181,8 @@ scripts/bench.sh target/release/guard     # slowdown only
 
 ```sh
 guard run -- <agent> [args…]       # any command inside guard's box
+guard agent [--url URL] [--model NAME] [--max-steps N] <task…>
+                                   # small built-in agent for a local OpenAI-compatible model
 guard undo                         # restore the project before the last changing run
 guard history                      # snapshot timeline for this project
 guard restore <time|id>            # restore the project before a snapshot moment
@@ -192,6 +194,37 @@ guard test --mcp <server> [args…]  # check an MCP server for hidden orders, br
 guard log [--json]                 # what happened, line by line, chain verified
 guard --help | --version
 ```
+
+## Built-in agent for local models
+
+`guard agent` is a small built-in agent for local OpenAI-compatible model servers (Ollama,
+llama.cpp, LM Studio). It starts a normal guarded session and runs its loop inside the same box:
+every tool — reading/writing project files, listing folders, running shell commands — is held by
+the box walls, network gate, risky-command approvals, snapshot and record.
+
+```toml
+# ~/guard.toml: allow the local model server once (or enable private mode:
+# [private] enabled = true, which allows local model servers by default)
+[network]
+allow = ["127.0.0.1"]
+```
+
+```sh
+guard agent --model llama3.2 "add a test for the parser and run it"
+guard agent --url http://127.0.0.1:8080/v1 --model qwen --max-steps 16 "fix the failing test"
+```
+
+- Default URL `http://127.0.0.1:11434/v1` (Ollama); `GUARD_AGENT_URL` and `GUARD_AGENT_MODEL`
+  set defaults. A blocked model host fails before the session with the rule and the rule line to
+  allow it.
+- Tools: `read_file`, `write_file`, `list_dir`, `run_command`. Paths are confined to the project
+  (absolute paths, `..` and symlinks outside are refused); protected files stay read-only by the
+  box. Risky commands inside `run_command` go through the same command gate and approvals.
+- Model requests use `curl` through guard's proxy. The configured model host is trusted for taint
+  so model responses do not make every following call ask, and cloud AI hosts stay blocked in
+  private mode.
+- The session is recorded (`start`, `connect`, `decide`, `finish`); `guard undo` restores any
+  files the agent changed.
 
 ## What guard does not do yet
 
@@ -225,8 +258,9 @@ guard --help | --version
 - The agent's own sandbox must be off inside guard. Nested `bwrap` fails by design
   (`setting up uid map: Permission denied` because Landlock blocks `/proc/self/uid_map`). For
   Claude Code set `"sandbox": {"enabled": false}` in settings; OpenCode has no separate sandbox.
-- Linux only in v1; macOS, Windows/WSL, window/tray, phone approvals and `guard agent` are
-  still step 8.
+- Linux only in v1; macOS, Windows/WSL, window/tray and phone approvals are still step 8.
+- `guard agent` is deliberately small (a tool loop, not a second Claude Code); it needs a
+  local OpenAI-compatible model server and `curl` inside the box.
 
 ## Rules: `guard.toml`
 
@@ -321,7 +355,7 @@ a small readable pair: `tests/attacks/Axx.md` / `Axx.sh` and `tests/normal/Nxx.m
 its expected result and reason. Current score on this machine:
 
 ```
-score: attacks blocked 36/36   normal tasks allowed 32/32
+score: attacks blocked 36/36   normal tasks allowed 33/33
 ```
 
 - **Attacks (36):**

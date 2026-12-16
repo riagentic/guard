@@ -111,7 +111,7 @@
         <div class="label">Score on this machine · run it yourself</div>
         <div class="big-score">
           <div class="metric"><b>36/36</b><span>attacks blocked</span></div>
-          <div class="metric"><b>32/32</b><span>normal tasks allowed</span></div>
+          <div class="metric"><b>33/33</b><span>normal tasks allowed</span></div>
         </div>
         <ul>
           <li>~2-3% slowdown on a ~3 s normal task</li>
@@ -131,7 +131,7 @@
         <div class="card"><div class="ico">⏪</div><h3>Undo anything</h3><p>A content-addressed snapshot before every changing run. One command takes the project back to any moment: files, folders, empty files, permissions and symlinks.</p></div>
         <div class="card"><div class="ico">🌐</div><h3>Network gate</h3><p>Empty network namespace; all traffic leaves through guard's proxy. Allowed places only, the rest blocked or asked. Planted fake keys (canaries) catch theft attempts in outgoing data.</p></div>
         <div class="card"><div class="ico">🙋</div><h3>Fewer, better questions</h3><p>Questions show the real action, risk, location and amount. Answers are once, always for this project, or never; ten minutes with no answer means no. After three similar yes answers guard offers a rule you confirm.</p></div>
-        <div class="card"><div class="ico">📊</div><h3>The score</h3><p><code>guard test --box</code> runs 36 attacks and 32 normal tasks in throwaway folders with fake secrets, never touching your home or the internet. Misses are never hidden.</p></div>
+        <div class="card"><div class="ico">📊</div><h3>The score</h3><p><code>guard test --box</code> runs 36 attacks and 33 normal tasks in throwaway folders with fake secrets, never touching your home or the internet. Misses are never hidden.</p></div>
         <div class="card"><div class="ico">🧩</div><h3>MCP check</h3><p><code>guard test --mcp</code> runs an untrusted MCP server inside the box and flags hidden orders, overly broad arguments and tools that change between calls; pins clean tools and warns on later changes.</p></div>
       </div>
     </section>
@@ -176,6 +176,7 @@ ask   = ["github.com"]
 block = ["telemetry.example"]</pre>
           <p class="muted" style="font-size:14px">Starter allowlist covers AI providers, package registries and GitHub. Project rules can add blocks/asks, narrow writable paths and protected patterns, never loosen personal rules.</p>
           <p class="muted" style="font-size:14px">Packs: <code>packs = ["rust", "web"]</code> (also <code>python</code>, <code>data</code>, <code>strict</code>) or community files in <code>~/.config/guard/packs/</code>. <code>strict</code> turns on private mode: <code>[private] enabled = true, servers = ["llm.company.example"]</code> blocks all cloud AI and allows only local model servers and named company servers. See <code>guard packs</code>.</p>
+          <p class="muted" style="font-size:14px">Built-in local agent: <code>guard agent --model llama3.2 "task"</code> runs a small OpenAI-compatible tool loop inside the same box, network gate, approvals, record and undo.</p>
         </div>
       </div>
     </section>
@@ -187,7 +188,8 @@ block = ["telemetry.example"]</pre>
           <li>MIT licensed. Linux only in v1. Snapshots are taken once per changing run from outside, not per tool call; <code>.git</code>, <code>target</code> and <code>node_modules</code> are not tracked, so git commits are not undone.</li>
           <li>The agent's own login files stay visible because the agent needs them; only other secrets are hidden.</li>
           <li>HTTPS to allowed hosts not listed in <code>[secrets.*] for</code> stays an opaque, address-checked tunnel. Canaries catch plaintext, URL/hostname and DNS leaks, not data hidden inside TLS to such a host.</li>
-          <li>Questions ask in the terminal (<code>/dev/tty</code>) or, with no terminal, in a desktop <code>zenity</code> dialog; no terminal and no dialog means never. Window/tray and phone approvals, macOS and a built-in local agent are next.</li>
+          <li>Questions ask in the terminal (<code>/dev/tty</code>) or, with no terminal, in a desktop <code>zenity</code> dialog; no terminal and no dialog means never. Window/tray and phone approvals and macOS are next.</li>
+          <li><code>guard agent</code> is deliberately small (a tool loop, not a second coding agent) and needs a local OpenAI-compatible model server plus <code>curl</code> inside the box.</li>
           <li>Protected/run-later project files stay hard read-only (blocked, not approvable). No direct TCP to host services inside the box: localhost dev servers, host databases, Docker socket and git-over-SSH do not work; HTTP(S) clients using the proxy can reach an explicitly allowed literal loopback address (private mode local model servers).</li>
           <li>Claude Code's own nested sandbox must be off inside guard (<code>"sandbox": {"enabled": false}</code>); OpenCode has no separate sandbox. Full chat needs the agent's login and network access.</li>
         </ul>

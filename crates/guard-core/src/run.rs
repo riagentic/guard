@@ -43,6 +43,8 @@ pub struct RunOptions {
     /// in memory for this session only.
     pub approvals_root: Option<PathBuf>,
     pub approver: Arc<dyn Approver>,
+    /// Extra hosts whose responses do not taint the session.
+    pub trusted_hosts: Vec<String>,
 }
 
 pub struct RunResult {
@@ -155,6 +157,7 @@ pub fn execute(
             secrets: secrets.clone(),
             extra_roots_der: Vec::new(),
             approvals: Some(approvals.clone()),
+            trusted_hosts: opts.trusted_hosts.clone(),
         },
     ) {
         Ok(p) => p,

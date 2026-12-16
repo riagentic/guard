@@ -4,6 +4,7 @@
 //! in-box relay, project diffs, the record hash chain, and the box attack
 //! suite.
 
+pub mod agent;
 pub mod approval;
 pub mod attacks;
 pub mod boxargs;

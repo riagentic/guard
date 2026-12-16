@@ -46,6 +46,9 @@ pub struct ProxyConfig {
     pub secrets: SecretSet,
     pub extra_roots_der: Vec<Vec<u8>>,
     pub approvals: Option<Arc<ApprovalService>>,
+    /// Additional hosts whose responses do not taint the session (the
+    /// configured model server of `guard agent`).
+    pub trusted_hosts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,7 +227,7 @@ pub fn start(
         upstream,
         secrets: config.secrets,
         approvals: config.approvals,
-        taint: TaintState::new(),
+        taint: TaintState::with_trusted(config.trusted_hosts),
     });
     let listener = UnixListener::bind(socket_path)?;
     listener.set_nonblocking(true)?;
@@ -1371,7 +1374,7 @@ fn display_target(target: &str) -> String {
 }
 
 fn mark_taint(events: &Arc<Mutex<Vec<DecisionEvent>>>, taint: &TaintState, host: &str) {
-    if crate::taint::trusted_source(host) {
+    if taint.is_trusted(host) {
         return;
     }
     if taint.set() {
@@ -1929,6 +1932,7 @@ mod tests {
                 secrets,
                 extra_roots_der: vec![upstream_ca],
                 approvals: None,
+                trusted_hosts: Vec::new(),
             },
         )
         .unwrap();
@@ -2037,6 +2041,7 @@ mod tests {
                 secrets,
                 extra_roots_der: vec![upstream_ca],
                 approvals: None,
+                trusted_hosts: Vec::new(),
             },
         )
         .unwrap();

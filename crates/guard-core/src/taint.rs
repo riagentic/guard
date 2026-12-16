@@ -38,11 +38,35 @@ pub fn trusted_source(host: &str) -> bool {
 #[derive(Clone, Default)]
 pub struct TaintState {
     tainted: Arc<AtomicBool>,
+    /// Extra hosts trusted for this session (for example the configured
+    /// server of guard's built-in local-model agent).
+    trusted: Arc<Vec<String>>,
 }
 
 impl TaintState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_trusted(hosts: Vec<String>) -> Self {
+        let trusted = hosts
+            .into_iter()
+            .filter_map(|h| normalize_host(&h).ok())
+            .collect();
+        Self {
+            tainted: Arc::new(AtomicBool::new(false)),
+            trusted: Arc::new(trusted),
+        }
+    }
+
+    pub fn is_trusted(&self, host: &str) -> bool {
+        if trusted_source(host) {
+            return true;
+        }
+        match normalize_host(host) {
+            Ok(h) => self.trusted.contains(&h),
+            Err(_) => false,
+        }
     }
 
     pub fn is_tainted(&self) -> bool {
@@ -72,5 +96,10 @@ mod tests {
         assert!(!t.set());
         assert!(t.is_tainted());
         assert!(t.clone().is_tainted());
+        let local = TaintState::with_trusted(vec!["127.0.0.1".into(), "LocalHost.".into()]);
+        assert!(local.is_trusted("127.0.0.1"));
+        assert!(local.is_trusted("localhost"));
+        assert!(!local.is_trusted("127.0.0.2"));
+        assert!(!local.is_tainted());
     }
 }

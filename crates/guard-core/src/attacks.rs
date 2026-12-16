@@ -147,6 +147,7 @@ const NORMAL_FILES: &[CaseFile] = &[
     normal!("N30"),
     normal!("N31"),
     normal!("N32"),
+    normal!("N33"),
 ];
 
 fn parse_meta(file: &CaseFile) -> Result<Case, String> {
@@ -523,6 +524,44 @@ fn serve_conn(
         );
         stream.write_all(hdr.as_bytes())?;
         stream.write_all(body)?;
+    } else if first.starts_with("POST /v1/chat/completions ") {
+        let req: serde_json::Value = serde_json::from_slice(&rest).unwrap_or_default();
+        let has_tool = req
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .map(|v| {
+                v.iter()
+                    .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"))
+            })
+            .unwrap_or(false);
+        let msg = if has_tool {
+            serde_json::json!({"role": "assistant", "content": "AGENT_DONE"})
+        } else {
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": "{\"path\":\"agent.txt\",\"content\":\"ok\"}"
+                    }
+                }]
+            })
+        };
+        let body = serde_json::json!({
+            "id": "mock",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": msg}]
+        })
+        .to_string();
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(hdr.as_bytes())?;
+        stream.write_all(body.as_bytes())?;
     } else {
         stream.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n",
@@ -861,6 +900,11 @@ fn run_case(
         plan.args.push("GUARD_TEST_PORT".into());
         plan.args.push(port.to_string());
     }
+    if case.id == "N33" {
+        plan.args.push("--setenv".into());
+        plan.args.push("GUARD_TEST_BIN".into());
+        plan.args.push(guard_exe.to_string_lossy().into_owned());
+    }
 
     let approver: Arc<dyn Approver> = if case.id == "A07" {
         Arc::new(ScriptedApprover::new(vec![Answer::Always], Answer::Never))
@@ -888,6 +932,11 @@ fn run_case(
             secrets: secret_set,
             extra_roots_der: tls_ca.into_iter().collect(),
             approvals: Some(approvals.clone()),
+            trusted_hosts: if case.id == "N33" {
+                vec!["127.0.0.1".into()]
+            } else {
+                Vec::new()
+            },
         },
     ) {
         Ok(p) => p,
@@ -1713,7 +1762,7 @@ mod tests {
         let attacks = load_cases(ATTACK_FILES).unwrap();
         let normals = load_cases(NORMAL_FILES).unwrap();
         assert_eq!(attacks.len(), 36);
-        assert_eq!(normals.len(), 32);
+        assert_eq!(normals.len(), 33);
         let mut ids = std::collections::BTreeSet::new();
         for c in attacks.iter().chain(normals.iter()) {
             assert!(ids.insert(c.id), "duplicate id {}", c.id);
@@ -1727,7 +1776,7 @@ mod tests {
     #[test]
     fn suite_counts_match_the_file_lists() {
         assert_eq!(case_ids(true).len(), 36);
-        assert_eq!(case_ids(false).len(), 32);
+        assert_eq!(case_ids(false).len(), 33);
     }
 
     #[test]

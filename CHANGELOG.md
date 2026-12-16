@@ -12,6 +12,11 @@
 - Desktop approval dialog when `guard run` has no terminal: `zenity` lists Allow once /
   Always for this project / Never with a 10-minute timeout and defaults to Never. Terminal
   still wins when `/dev/tty` exists; missing zenity, cancel or timeout still means Never.
+- Built-in local agent `guard agent [--url URL] [--model NAME] [--max-steps N] <task…>`: a
+  small OpenAI-compatible tool loop (`read_file`, `write_file`, `list_dir`, `run_command`)
+  inside a normal guarded session (box, proxy, approvals, record, undo). Defaults to Ollama's
+  `http://127.0.0.1:11434/v1`; configured model host is trusted for taint; private mode still
+  blocks cloud AI. Normal task N33 covers the loop in `guard test --box` (now 36/36 + 33/33).
 
 ## 1.0.0 — 2026-12-16
 

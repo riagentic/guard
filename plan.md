@@ -355,7 +355,6 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
   - Tests: policy unit tests for built-in packs, pack file overrides/refusals, private allow
     filtering/cloud-AI block/local toggle/server validation, strict pack and project
     tightening rules; `cargo test --offline --workspace` and `guard test --box` pass.
-  - Still open in step 8: window and tray, phone/desktop approvals, macOS, `guard agent`.
 - **Desktop approvals (done 2026-12-16)**:
   - `DesktopApprover` in `approval.rs` asks with a `zenity --list --radiolist` dialog (Allow
     once / Always for this project / Never, default Never, `--timeout=600`, `--no-markup`);
@@ -368,4 +367,23 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
     binary/confirm, plus manual end-to-end from a no-tty session with a fake zenity: risky
     command `docker run x` allowed once, executed inside the box, recorded as `ask:command`.
   - `cargo test --offline --workspace` 65 passed; clippy `-D warnings` + fmt clean.
-  - Still open in step 8: window and tray, phone approvals, macOS, `guard agent`.
+
+- **Built-in local agent `guard agent` (done 2026-12-16)**:
+  - `crates/guard-core/src/agent.rs`: outer `guard agent` starts a normal guarded session and
+    runs hidden `guard __agent` inside the box. The in-box loop calls an OpenAI-compatible
+    `/chat/completions` endpoint through guard's proxy with `curl` (default Ollama
+    `http://127.0.0.1:11434/v1`, model default `llama3.2`, `--url`/`--model`/`--max-steps`,
+    env `GUARD_AGENT_URL`/`GUARD_AGENT_MODEL`), with tools `read_file`, `write_file`,
+    `list_dir`, `run_command` (relative paths confined to the project, symlink escapes
+    refused, command timeout 120s, output clipped). Configured model host is added to
+    `TaintState` trusted hosts via `ProxyConfig.trusted_hosts`/`RunOptions.trusted_hosts`;
+    policy-blocked model hosts fail before the session with the allow line/private mode hint.
+  - Risky commands in `run_command` go through the relay seccomp approval gate; file writes
+    stay under the box walls; snapshots/undo and record cover the session.
+  - Tests: 4 unit tests (args/url/tools/path escapes/command timeout), N33 normal task in
+    `guard test --box` (mock local model + write_file tool) → **36/36 + 33/33**; workspace 69
+    passed; manual end-to-end
+    with mock model: write_file/run_command/read_file then final answer, private mode local
+    model allowed, cloud AI `api.openai.com` blocked, risky `docker run x` denied via approval
+    and recorded, `guard undo` removed the written file, no taint event from model host.
+  - Still open in step 8: window and tray, phone approvals, macOS.

@@ -9,6 +9,8 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage:
   guard run -- <agent> [args…]   run an agent inside the box
+  guard agent [--url URL] [--model NAME] [--max-steps N] <task…>
+                                 run the small built-in agent for a local model
   guard undo                     restore the project before the last change
   guard history                  show the snapshot timeline
   guard restore <time|id>        restore the project before a snapshot moment
@@ -81,6 +83,10 @@ fn main() -> ExitCode {
         let code = guard_core::relay::run(&args[1..]);
         return ExitCode::from(code.clamp(0, 255) as u8);
     }
+    if args.first().map(String::as_str) == Some("__agent") {
+        let code = guard_core::agent::run_cli(&args[1..]);
+        return ExitCode::from(code.clamp(0, 255) as u8);
+    }
 
     let go = || -> std::io::Result<Result<(String, u8), (u8, String)>> {
         let cfg = aio::config!();
@@ -120,6 +126,7 @@ fn cli(
 ) -> Result<(String, u8), (u8, String)> {
     match args.first().map(String::as_str) {
         Some("run") => cmd_run(cfg, dirs, args),
+        Some("agent") => cmd_agent(cfg, dirs, args),
         Some("undo") => cmd_undo(cfg, dirs, &args[1..]),
         Some("history") => cmd_history(dirs, &args[1..]),
         Some("restore") => cmd_restore(cfg, dirs, &args[1..]),
@@ -130,6 +137,75 @@ fn cli(
         Some("--help") | Some("-h") | Some("help") | None => Ok((USAGE.trim_end().into(), 0)),
         Some("--version") | Some("-V") => Ok((format!("guard {}", aio::app_version!()), 0)),
         Some(other) => Err((2, format!("guard: unknown command `{other}`\n{USAGE}"))),
+    }
+}
+
+fn cmd_agent(
+    cfg: &aio::config::Config,
+    dirs: &aio::paths::AppDirs,
+    args: &[String],
+) -> Result<(String, u8), (u8, String)> {
+    let parsed =
+        guard_core::agent::parse_args(&args[1..]).map_err(|e| (2, format!("guard agent: {e}")))?;
+    let host =
+        guard_core::agent::url_host(&parsed.url).map_err(|e| (2, format!("guard agent: {e}")))?;
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| (1, "guard: HOME is not set (fail closed)".into()))?;
+    let project =
+        std::env::current_dir().map_err(|e| (1, format!("guard: current folder: {e}")))?;
+    let policy = Policy::load_standard(&home, &project)
+        .map_err(|e| (1, format!("guard: rules: {e} (fail closed)")))?;
+    let decision = policy.decide_network(&host);
+    if decision.verdict == guard_core::policy::Verdict::Block {
+        return Err((
+            1,
+            format!(
+                "guard agent: the rules block the model server {host} ({})\n  allow it in your personal ~/guard.toml with:\n  [network]\n  allow = [\"{host}\"]\n  or enable private mode for local model servers: [private] enabled = true",
+                decision.rule
+            ),
+        ));
+    }
+    let src = aio::Source::<guard::Session>::for_app(cfg, dirs).map_err(|e| {
+        (
+            1,
+            format!("guard: cannot open the record (fail closed): {e}"),
+        )
+    })?;
+    let mut rec = AioRecorder { src };
+    let exe =
+        std::env::current_exe().map_err(|e| (1, format!("guard: cannot find own binary: {e}")))?;
+    let agent = vec![
+        exe.to_string_lossy().into_owned(),
+        "__agent".into(),
+        "--url".into(),
+        parsed.url.clone(),
+        "--model".into(),
+        parsed.model.clone(),
+        "--max-steps".into(),
+        parsed.max_steps.to_string(),
+        "--".into(),
+        parsed.task.clone(),
+    ];
+    let opts = RunOptions {
+        home,
+        project,
+        agent,
+        snapshot_root: Some(dirs.data.join("snapshots")),
+        approvals_root: Some(dirs.data.join("approvals")),
+        approver: std::sync::Arc::new(guard_core::approval::AutoApprover),
+        trusted_hosts: vec![host],
+    };
+    match run::execute(&exe, &opts, &policy, &mut rec) {
+        Ok(res) => {
+            let code = if res.code == 0 {
+                0
+            } else {
+                res.code.clamp(1, 255) as u8
+            };
+            Ok((String::new(), code))
+        }
+        Err(e) => Err((1, e)),
     }
 }
 
@@ -173,6 +249,7 @@ fn cmd_run(
         snapshot_root: Some(dirs.data.join("snapshots")),
         approvals_root: Some(dirs.data.join("approvals")),
         approver: std::sync::Arc::new(guard_core::approval::AutoApprover),
+        trusted_hosts: Vec::new(),
     };
     match run::execute(&exe, &opts, &policy, &mut rec) {
         Ok(res) => {
