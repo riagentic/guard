@@ -386,7 +386,6 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8; window/tray and p
     with mock model: write_file/run_command/read_file then final answer, private mode local
     model allowed, cloud AI `api.openai.com` blocked, risky `docker run x` denied via approval
     and recorded, `guard undo` removed the written file, no taint event from model host.
-  - Still open in step 8: macOS.
 
 - **Phone approvals (done 2026-12-16)**:
   - `crates/guard-core/src/phone.rs`: `PhoneApprover` serves a small HTTPS page while a session
@@ -406,7 +405,6 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8; window/tray and p
     the real binary: phone page shown on a guarded inner `/usr/bin/docker run x` question,
     answered once over HTTPS, `guard log` records `ask:command` decision allow with rule
     `approval:command` and answer `once`.
-  - Still open in step 8: macOS.
 
 - **Window and tray (done 2026-12-16)**:
   - `app/src/window.rs`: `guard window` opens the aio-rs desktop window and tray under its own
@@ -434,4 +432,48 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8; window/tray and p
     showed `36/36 + 33/33`, and a no-terminal `docker run x` question appeared in the window and
     Allow once ran it and recorded `ask:command` allow via `approval:command`.
   - `guard test --box` **36/36 + 33/33**.
-  - Still open in step 8: macOS.
+
+- **macOS (done 2026-12-16)**:
+  - `crates/guard-core/src/macbox.rs`: macOS box with Seatbelt (`sandbox-exec -f box.sb`
+    under the guard socket folder, `0600`): `(deny default)` and last-match-wins rules: process,
+    sysctl, mach, IPC, file read/ioctl, then writes allowed only to `/private/tmp`,
+    `/private/var/tmp`, TMPDIR and the agent's own state folders after explicitly denying writes
+    to the real home and the whole project; the allowed project part (or narrowed writable
+    subfolders) is opened again after that deny, then protected run-later files, protected agent
+    settings and the guard socket folder are denied write; real secret paths (and symlink
+    targets) are denied read. Box `HOME` is a shadow home folder inside the guard socket folder:
+    non-secret entries are symlinks to the real home and existing secret paths are replaced by
+    canary decoys (`canary::decoy_files`/`decoy_file`). Environment is clean via
+    `/usr/bin/env -i` with the same short whitelist as Linux (HOME shadow, GUARD, USER/LOGNAME,
+    PATH/TERM/locale/TZ, RUSTUP_HOME, secret stand-ins).
+  - Network: `proxy::forward_tcp` binds a host `127.0.0.1` random port and forwards to the
+    existing Unix-socket proxy; `boxargs::attach_proxy` records the port, sets the CA bundle
+    path and appends `(allow network-outbound (remote tcp "localhost:<port>"))` to the profile,
+    so the box reaches only guard's proxy (no direct host ports, DNS or inbound). `guard run`,
+    `guard test --box` and `guard test --mcp` spawn through `boxargs::spawn_command` (bwrap on
+    Linux; `sandbox-exec ... /usr/bin/env -i ...` with cwd set to the project on macOS).
+  - Accepted sockets from non-blocking listeners are set back to blocking (BSD/macOS inherits
+    `O_NONBLOCK` from the listener; this fixed TLS/HTTP connections and approval/phone/window
+    sockets on macOS); all proxy, approval, phone, window, relay and test servers do this.
+  - Approvals: `MacDesktopApprover` asks with `osascript` `display dialog` (Allow once / Always
+    for this project / Never, default Never, `giving up after 600`, AppleScript text quoted and
+    newlines joined with `return`); any error, gave-up or unexpected output maps to Never;
+    `confirm_rule` uses Always allow / No with default No; `AutoApprover` picks it on macOS.
+  - Snapshots use APFS `clonefile` reflinks on macOS with the existing copy fallback. Test
+    scripts are portable (shasum fallback, base64 stdin/-D, `sed` without GNU `-i`, `find -H` for
+    A16, skipped A03/A07). `install.sh` accepts Darwin and fetches `apple-darwin` assets
+    (arm64→aarch64, x86_64); `release.yml` builds `aarch64-apple-darwin` (`macos-latest`) and
+    `x86_64-apple-darwin` (`macos-15-intel`); `.github/workflows/ci.yml` runs fmt, clippy,
+    unit tests, the box suite and an installer smoke test on `ubuntu-latest`, `macos-latest` and
+    `macos-26-intel`, with cargo caching.
+  - Limitation: macOS has no unprivileged kernel exec notification; risky command approvals
+    (Linux seccomp gate) are not intercepted on macOS. `guard test --box` skips A03/A07 there,
+    prints `skipped A03/A07: kernel exec approval gate is Linux-only (seccomp)` and reports
+    `attacks blocked 34/34   normal tasks allowed 33/33` (Linux remains 36/36 + 33/33). The
+    macOS window/tray code builds and its unit/box tests pass, but GUI interaction was only
+    exercised on Linux (no local macOS host; all macOS checks ran on GitHub Actions
+    `macos-latest` = macOS 26 arm64 and `macos-26-intel`).
+  - Checks: CI Linux + macOS: fmt, clippy `-D warnings`, unit tests (85 total on Linux; 82 on
+    macOS), box suite (36/36 + 33/33 Linux; 34/34 + 33/33 with 2 skipped macOS), installer smoke
+    test; local Linux `cargo test --offline --workspace` 85 passed, clippy/fmt clean, box suite
+    36/36 + 33/33.

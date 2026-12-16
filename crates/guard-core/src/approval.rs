@@ -315,6 +315,150 @@ impl Approver for DesktopApprover {
     }
 }
 
+/// Ask in a macOS dialog (`osascript`) when there is no terminal or window.
+/// Timeout, cancel, missing osascript or unexpected output means **never**.
+pub struct MacDesktopApprover {
+    bin: PathBuf,
+    timeout: Duration,
+}
+
+impl Default for MacDesktopApprover {
+    fn default() -> Self {
+        Self {
+            bin: PathBuf::from("osascript"),
+            timeout: ASK_TIMEOUT,
+        }
+    }
+}
+
+impl MacDesktopApprover {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn run(&self, script: &str) -> Option<(i32, String)> {
+        let mut tries = 0;
+        let mut child: Child = loop {
+            match Command::new(&self.bin)
+                .arg("-e")
+                .arg(script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        };
+        let deadline = Instant::now() + self.timeout + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        }?;
+        let mut out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut out);
+        }
+        Some((status.code().unwrap_or(-1), out))
+    }
+
+    fn question_script(&self, q: &Question, repeats: u32) -> String {
+        let mut text = q.prompt();
+        if repeats >= RULE_AFTER {
+            text.push_str(&format!(
+                "\n(you said yes {} times; choose 'Always for this project' to confirm a rule)",
+                repeats
+            ));
+        }
+        let secs = self.timeout.as_secs().clamp(1, 86400);
+        format!(
+            "set r to display dialog {} with title \"guard approval\" buttons {{\"Allow once\", \"Always for this project\", \"Never\"}} default button \"Never\" cancel button \"Never\" giving up after {secs}\nreturn \"btn:\" & (button returned of r) & \" gave:\" & (gave up of r)",
+            apple_script_text(&text)
+        )
+    }
+
+    fn confirm_script(&self, q: &Question) -> String {
+        let secs = self.timeout.as_secs().clamp(1, 86400);
+        let text = format!(
+            "guard: you allowed this 3 times. Always allow `{}` for this project?",
+            q.action
+        );
+        format!(
+            "set r to display dialog {} with title \"guard approval\" buttons {{\"Always allow\", \"No\"}} default button \"No\" cancel button \"No\" giving up after {secs}\nreturn \"btn:\" & (button returned of r) & \" gave:\" & (gave up of r)",
+            apple_script_text(&text)
+        )
+    }
+}
+
+/// Build an AppleScript string expression from plain text (line breaks become
+/// `return` joins; quotes and backslashes are escaped).
+fn apple_script_text(text: &str) -> String {
+    let mut parts = Vec::new();
+    for line in text.split('\n') {
+        let mut s = String::from("\"");
+        for c in line.chars() {
+            match c {
+                '\\' => s.push_str("\\\\"),
+                '"' => s.push_str("\\\""),
+                other => s.push(other),
+            }
+        }
+        s.push('"');
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        return "\"\"".into();
+    }
+    parts.join(" & return & ")
+}
+
+fn answer_from_osascript(status: i32, stdout: &str) -> Answer {
+    if status != 0 {
+        return Answer::Never;
+    }
+    let out = stdout.trim();
+    if !out.contains("gave:false") {
+        return Answer::Never;
+    }
+    if out.contains("btn:Allow once") {
+        Answer::Once
+    } else if out.contains("btn:Always for this project") {
+        Answer::Always
+    } else {
+        Answer::Never
+    }
+}
+
+impl Approver for MacDesktopApprover {
+    fn answer(&self, q: &Question, repeats: u32) -> Answer {
+        match self.run(&self.question_script(q, repeats)) {
+            Some((status, out)) => answer_from_osascript(status, &out),
+            None => Answer::Never,
+        }
+    }
+
+    fn confirm_rule(&self, q: &Question) -> bool {
+        match self.run(&self.confirm_script(q)) {
+            Some((0, out)) => out.contains("gave:false") && out.contains("btn:Always allow"),
+            _ => false,
+        }
+    }
+}
+
 /// One request sent to a running guard window over its local approval
 /// socket. `confirm` asks the three-yes rule confirmation; otherwise the
 /// window shows the question with once / always / never.
@@ -490,7 +634,7 @@ impl Approver for AutoApprover {
         } else if let Some(socket) = self.window_socket() {
             WindowApprover::new(socket).answer(q, repeats)
         } else {
-            DesktopApprover::new().answer(q, repeats)
+            desktop_answer(q, repeats)
         }
     }
 
@@ -500,9 +644,27 @@ impl Approver for AutoApprover {
         } else if let Some(socket) = self.window_socket() {
             WindowApprover::new(socket).confirm_rule(q)
         } else {
-            DesktopApprover::new().confirm_rule(q)
+            desktop_confirm(q)
         }
     }
+}
+
+/// Desktop dialog fallback for the current platform.
+#[cfg(target_os = "macos")]
+fn desktop_answer(q: &Question, repeats: u32) -> Answer {
+    MacDesktopApprover::new().answer(q, repeats)
+}
+#[cfg(not(target_os = "macos"))]
+fn desktop_answer(q: &Question, repeats: u32) -> Answer {
+    DesktopApprover::new().answer(q, repeats)
+}
+#[cfg(target_os = "macos")]
+fn desktop_confirm(q: &Question) -> bool {
+    MacDesktopApprover::new().confirm_rule(q)
+}
+#[cfg(not(target_os = "macos"))]
+fn desktop_confirm(q: &Question) -> bool {
+    DesktopApprover::new().confirm_rule(q)
 }
 
 fn read_line_timeout(fd: i32, timeout: Duration) -> Option<String> {
@@ -841,6 +1003,7 @@ impl ApprovalSocket {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let service = service.clone();
                         std::thread::spawn(move || {
                             let _ = serve_approval(stream, service);
@@ -1220,6 +1383,87 @@ mod tests {
         drop(stale_listener);
         assert!(stale.exists());
         assert!(!WindowApprover::available(&stale));
+    }
+
+    #[test]
+    fn mac_desktop_choices_map_and_script_is_quoted() {
+        assert_eq!(
+            answer_from_osascript(0, "btn:Allow once gave:false\n"),
+            Answer::Once
+        );
+        assert_eq!(
+            answer_from_osascript(0, "btn:Always for this project gave:false\n"),
+            Answer::Always
+        );
+        assert_eq!(
+            answer_from_osascript(0, "btn:Never gave:false\n"),
+            Answer::Never
+        );
+        assert_eq!(
+            answer_from_osascript(0, "btn:Never gave:true\n"),
+            Answer::Never
+        );
+        assert_eq!(
+            answer_from_osascript(1, "btn:Allow once gave:false"),
+            Answer::Never
+        );
+        let text = apple_script_text("a \"b\" \\ c\nd");
+        assert_eq!(text, "\"a \\\"b\\\" \\\\ c\" & return & \"d\"");
+    }
+
+    #[test]
+    fn mac_desktop_approver_runs_osascript_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let write_script = |name: &str, body: &str| -> PathBuf {
+            let p = d.path().join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        let q = question("network:m", false);
+        let once = MacDesktopApprover {
+            bin: write_script("osa-once", "printf 'btn:Allow once gave:false\\n'; exit 0"),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(once.answer(&q, 1), Answer::Once);
+        let always = MacDesktopApprover {
+            bin: write_script(
+                "osa-always",
+                "printf 'btn:Always for this project gave:false\\n'",
+            ),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(always.answer(&q, 1), Answer::Always);
+        let gaveup = MacDesktopApprover {
+            bin: write_script("osa-gaveup", "printf 'btn:Allow once gave:true\\n'"),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(gaveup.answer(&q, 1), Answer::Never);
+        let missing = MacDesktopApprover {
+            bin: d.path().join("no-such-osascript"),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(missing.answer(&q, 1), Answer::Never);
+        assert!(!missing.confirm_rule(&q));
+        let yes = MacDesktopApprover {
+            bin: write_script("osa-yes", "printf 'btn:Always allow gave:false\\n'"),
+            timeout: Duration::from_secs(5),
+        };
+        assert!(yes.confirm_rule(&q));
+        let no = MacDesktopApprover {
+            bin: write_script("osa-no", "printf 'btn:No gave:false\\n'"),
+            timeout: Duration::from_secs(5),
+        };
+        assert!(!no.confirm_rule(&q));
+        let script = once.question_script(&q, 4);
+        assert!(script.contains("display dialog"));
+        assert!(script.contains("default button \"Never\""));
+        assert!(script.contains("giving up after 5"));
+        assert!(script.contains("you said yes 4 times"));
+        let confirm = once.confirm_script(&q);
+        assert!(confirm.contains("Always allow"));
+        assert!(confirm.contains("default button \"No\""));
     }
 
     #[test]

@@ -27,7 +27,11 @@ fail() {
 
 command -v uname >/dev/null 2>&1 || fail "uname is required"
 os=$(uname -s 2>/dev/null || true)
-[ "$os" = "Linux" ] || fail "guard supports Linux only for now (found: ${os:-unknown})"
+case "$os" in
+    Linux) target_suffix="unknown-linux-gnu" ;;
+    Darwin) target_suffix="apple-darwin" ;;
+    *) fail "guard supports Linux and macOS (found: ${os:-unknown})" ;;
+esac
 machine=$(uname -m 2>/dev/null || true)
 case "$machine" in
     x86_64|amd64) arch="x86_64" ;;
@@ -55,7 +59,7 @@ case "$VERSION" in
     v*) tag="$VERSION"; num="${VERSION#v}" ;;
     *) num="$VERSION"; tag="v${VERSION}" ;;
 esac
-asset="guard-${num}-${arch}-unknown-linux-gnu.tar.gz"
+asset="guard-${num}-${arch}-${target_suffix}.tar.gz"
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/guard-install.XXXXXX") || fail "cannot make a temporary folder"
 trap 'rm -rf "$TMP"' 0 1 2 15

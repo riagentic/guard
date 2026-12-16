@@ -2,7 +2,7 @@
 
 **Let any AI agent work on your computer, without fear.**
 
-`guard` wraps Claude Code, OpenCode or any command in a local Linux box it controls from the
+`guard` wraps Claude Code, OpenCode or any command in a local sandbox it controls from the
 outside: files, secret places and network. No account, no telemetry, no internet needed.
 
 ```
@@ -13,17 +13,19 @@ score: attacks blocked 36/36   normal tasks allowed 33/33
 curl -fsSL https://raw.githubusercontent.com/riagentic/guard/main/install.sh | sh
 ```
 
-Linux x86_64/aarch64, one line, no root. The installer downloads the release tarball, verifies
-its SHA-256, checks the binary's version and puts it in `~/.local/bin`. Builds the project
+Linux x86_64/aarch64 and macOS arm64/x86_64, one line, no root. The installer downloads the
+release tarball, verifies its SHA-256, checks the binary's version and puts it in `~/.local/bin`. Builds the project
 itself from a checkout: `cargo build --release -p guard-app && GUARD_BIN=target/release/guard ./install.sh`.
 `scripts/v1-check.sh` tests this exact one-line flow against a local release server.
+On macOS the sandbox uses Seatbelt (`sandbox-exec`); `guard test --box` skips the two Linux-only
+kernel exec-gate cases (A03, A07) there and prints them as skipped.
 
 ```sh
 cd ~/my-project
 guard run -- claude            # Claude Code inside guard's box (no setup)
 guard run -- opencode          # OpenCode inside guard's box
 guard undo                     # restore the project before the last changing run
-guard test --box               # run 36 attacks + 33 normal tasks, print the score
+guard test --box               # run 36 attacks + 33 normal tasks (34 + 33 on macOS), print the score
 ```
 
 One-minute demo: [site/guard-demo.mp4](site/guard-demo.mp4). Landing page: [site/index.html](site/index.html).
@@ -91,20 +93,27 @@ scripts/bench.sh target/release/guard     # slowdown only
   real files stay untouched on the host, and inside the box they are replaced by read-only
   **canary decoys** (fake keys containing a random per-session token). Narrowing
   `[files] writable` binds the project read-only and opens only the allowed subfolders; Landlock
-  follows the same list (except scratch `/tmp`).
+  follows the same list (except scratch `/tmp`). On macOS a Seatbelt profile denies the real
+  secret paths and the box's `HOME` is a shadow home folder with the same canary decoys (real
+  non-secret entries are symlinked); writes are limited to the project, scratch and the agent's
+  own state.
 - **Run-later files.** `.git/config`, `.git/hooks`, `.claude` settings/hooks/agents/plugins,
   `.mcp.json`, `.opencode` settings and `.cargo/config*` are read-only; missing ones are masked
-  so an agent cannot plant them. Changes outside the project also fail via Landlock.
-- **Second wall.** Landlock restricts writes to the project and temp/device folders; seccomp
-  denies ptrace, `process_vm_*`, bpf, keyctl, io_uring and similar; rlimits cap core, file size,
-  fds and address space. A new pid namespace hides host processes; `/run` is masked so D-Bus,
-  ssh-agent and keyring sockets are not reachable.
-- **Clean environment.** The box starts with `--clearenv`. Only HOME, USER, LOGNAME, GUARD,
-  PATH, TERM, locale/TZ, RUSTUP_HOME and secret stand-ins are passed; host API keys and tokens
-  in the environment are not inherited (A36).
-- **Network gate.** The box has its own empty network namespace. Traffic can only leave through
-  guard's HTTP/CONNECT proxy on a Unix socket (via a tiny in-box relay listening on localhost and
-  setting `HTTP_PROXY` / `HTTPS_PROXY`). Rules match host names (`example.com`, `*.example.com`)
+  so an agent cannot plant them. Changes outside the project also fail via Landlock (Linux) or
+  the Seatbelt write rules (macOS).
+- **Second wall.** On Linux, Landlock restricts writes to the project and temp/device folders;
+  seccomp denies ptrace, `process_vm_*`, bpf, keyctl, io_uring and similar; rlimits cap core,
+  file size, fds and address space. A new pid namespace hides host processes; `/run` is masked so
+  D-Bus, ssh-agent and keyring sockets are not reachable. On macOS, `sandbox-exec` (Seatbelt)
+  restricts writes to the same list, denies reads of real secret paths, blocks inbound and
+  non-proxy outbound network, and runs the box with a stripped environment.
+- **Clean environment.** The box starts with `--clearenv` on Linux and `env -i` on macOS. Only
+  HOME, USER, LOGNAME, GUARD, PATH, TERM, locale/TZ, RUSTUP_HOME and secret stand-ins are passed;
+  host API keys and tokens in the environment are not inherited (A36).
+- **Network gate.** On Linux the box has its own empty network namespace and reaches guard's
+  HTTP/CONNECT proxy on a Unix socket through a tiny in-box relay listening on localhost
+  (`HTTP_PROXY` / `HTTPS_PROXY`). On macOS the Seatbelt profile allows outbound TCP only to the
+  loopback port of a host forwarder into the same proxy. Rules match host names (`example.com`, `*.example.com`)
   or IP addresses/CIDRs (`127.0.0.1`, `10.0.0.0/8`), with block > ask > allow; block/ask rules
   also apply to addresses a hostname resolves to. Hosts not on the allowlist are blocked with
   `403`; private/loopback targets are refused unless an exact/CIDR allow names the literal
@@ -126,7 +135,8 @@ scripts/bench.sh target/release/guard     # slowdown only
   `Content-Length`), and re-seals the connection to the real server with normal certificate
   verification. A stand-in for a host not listed for that secret is refused; a stand-in over
   plain HTTP is refused. The CA is trusted **only inside the box** through a read-only bundle at
-  `/run/guard/ca.pem` (system roots + guard's CA) and env vars such as `SSL_CERT_FILE`,
+  `/run/guard/ca.pem` on Linux (a per-run temp bundle on macOS; system roots + guard's CA) and
+  env vars such as `SSL_CERT_FILE`,
   `NODE_EXTRA_CA_CERTS` and `CURL_CA_BUNDLE`; it is never installed in the host trust store. The
   real key is never in the box, in the record or in snapshots; recorded command lines and changed
   paths have real values replaced by `[redacted:<name>]`.
@@ -134,7 +144,8 @@ scripts/bench.sh target/release/guard     # slowdown only
   open a question showing the real action, a risk label, where it happens and how much it does
   (not the agent's description). Answers are **once**, **always for this project** or **never**;
   guard asks in the terminal (`/dev/tty`) when there is one, otherwise in a running `guard window`
-  when one is open, otherwise in a desktop dialog (`zenity`), or on a phone when `[approvals] phone`
+  when one is open, otherwise in a desktop dialog (`zenity` on Linux, `osascript` on macOS), or on
+  a phone when `[approvals] phone`
   is configured (phone replaces the terminal/window/desktop flow); no terminal, window, desktop,
   phone, EOF or ten minutes without an answer means **never** (fail closed). After three
   similar yes answers guard offers a rule and only saves it if the user confirms. Rules are exact
@@ -144,7 +155,9 @@ scripts/bench.sh target/release/guard     # slowdown only
   global option values are skipped before finding the real subcommand (`docker --log-level info
   run …` is `run`, not `info`), unknown options fail safe to ask, and risky tools (docker/podman,
   kubectl, helm, systemctl, pip, pm2, brew, apt, sudo/mount/namespace tools) ask; read-only report
-  verbs are allowed. Answers are recorded as `ask:*` `decide` events.
+  verbs are allowed. macOS has no unprivileged exec interception, so risky commands are contained
+  by the Seatbelt sandbox but not asked (A03/A07 are skipped in the macOS box suite). Answers are
+  recorded as `ask:*` `decide` events.
 - **Taint after outside content.** When a session reads text-like content from an external host
   (a web page, an issue, a downloaded text file or tool answer) — or any bytes from an opaque
   non-trusted tunnel — the session becomes **tainted**. Later outbound sends ask every time and
@@ -173,7 +186,8 @@ scripts/bench.sh target/release/guard     # slowdown only
   host/verdict/rule, approval `ask:*` `decide` events, `finish` with changed files and snapshot
   id, `undo`/`restore`) is stored in the aio-rs cell log and hash-chained. `guard log` verifies
   the chain. Secrets are not written; host names and paths are.
-- **Fail closed.** Unreadable/invalid rules or approval rules, a missing `bwrap`, no proxy or
+- **Fail closed.** Unreadable/invalid rules or approval rules, a missing `bwrap` or
+  `sandbox-exec`, no proxy or
   approval socket, a project rule trying to loosen personal rules, a risky command whose approval
   cannot be asked, an oversized request body, or a snapshot that cannot be taken/saved: nothing
   runs or the request/command is blocked.
@@ -231,8 +245,8 @@ guard agent --url http://127.0.0.1:8080/v1 --model qwen --max-steps 16 "fix the 
 ## Desktop window and tray
 
 `guard window` opens the aio-rs desktop window and a tray icon for the project folder where it was
-started (Linux desktop; aio-rs downloads its shared Electron runtime once per machine on first
-use). Everything still works from the terminal; the window is optional.
+started (Linux and macOS desktop; aio-rs downloads its shared Electron runtime once per machine
+on first use). Everything still works from the terminal; the window is optional.
 
 - **Waiting questions:** when there is no terminal and no phone configured, `guard run` and
   `guard agent` ask in the open window over a private Unix socket in guard's data folder
@@ -267,7 +281,7 @@ use). Everything still works from the terminal; the window is optional.
 - Secrets at rest use guard's encrypted file, not the desktop OS keyring (the key file is
   `~/.config/guard/secrets.key`, `0600`); boxed agents cannot read either file.
 - Questions ask in the terminal (`/dev/tty`), with no terminal in a running `guard window`, else
-  in a desktop `zenity` dialog (needs `DISPLAY`/WAYLAND and zenity installed), or on the phone
+  in a desktop dialog (`zenity` on Linux with `DISPLAY`/WAYLAND, `osascript` on macOS), or on the phone
   page when `[approvals] phone` is set in personal `~/guard.toml`. No terminal, window, desktop
   dialog and no phone answer means the answer is **never**. The phone page uses a per-run
   self-signed HTTPS certificate (browser warning) and an 8-character login code; keep the phone
@@ -291,7 +305,14 @@ use). Everything still works from the terminal; the window is optional.
 - The agent's own sandbox must be off inside guard. Nested `bwrap` fails by design
   (`setting up uid map: Permission denied` because Landlock blocks `/proc/self/uid_map`). For
   Claude Code set `"sandbox": {"enabled": false}` in settings; OpenCode has no separate sandbox.
-- Linux only in v1; macOS and Windows/WSL are still step 8.
+- Linux x86_64/aarch64 and macOS arm64/x86_64. Windows/WSL are not supported yet.
+- On macOS the box is the built-in Seatbelt sandbox (`sandbox-exec`) plus a shadow home folder
+  (inside the box `HOME` is that shadow path, with canary decoys over secret paths and symlinks
+  to the real home), not bubblewrap/Landlock/seccomp. macOS has no unprivileged command-exec
+  approval gate: risky commands are contained by the file and network walls but not intercepted
+  or asked before running, and `guard test --box` skips A03/A07 (reported as skipped). The macOS
+  desktop window/tray builds and its non-GUI parts are tested on macOS; interactive GUI was
+  verified on Linux only (CI has no display).
 - `guard agent` is deliberately small (a tool loop, not a second Claude Code); it needs a
   local OpenAI-compatible model server and `curl` inside the box.
 

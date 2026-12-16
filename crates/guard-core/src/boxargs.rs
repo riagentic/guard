@@ -1,9 +1,13 @@
 //! Rules + paths -> the exact bubblewrap arguments (and the list of writable
 //! directories for Landlock, and placeholder paths to clean up).
 
+#[cfg(target_os = "linux")]
 use crate::canary;
+#[cfg(target_os = "linux")]
 use crate::policy::Policy;
+#[cfg(target_os = "linux")]
 use crate::secret_paths;
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,6 +23,9 @@ pub struct BoxDirs<'a> {
     pub canary_dir: &'a Path,
 }
 
+#[cfg(target_os = "macos")]
+pub use crate::macbox::plan;
+
 #[derive(Clone, Debug)]
 pub struct BoxPlan {
     /// bubblewrap arguments, everything before the command (no `--`).
@@ -31,6 +38,75 @@ pub struct BoxPlan {
     pub home: PathBuf,
     pub project: PathBuf,
     pub agent: Option<String>,
+    /// Clean box environment (macOS passes it through `env -i`; Linux puts
+    /// its whitelist into bwrap `--setenv` arguments).
+    pub env: Vec<(String, String)>,
+    /// Sandbox profile file (macOS `sandbox-exec -f`); unused on Linux.
+    pub profile_file: Option<PathBuf>,
+    /// Loopback proxy port reachable from the box (macOS); `None` = no network.
+    pub proxy_port: Option<u16>,
+    /// CA bundle file inside the box (macOS), added to the box environment.
+    pub ca_file: Option<PathBuf>,
+}
+
+/// Add an environment variable to the box on any platform.
+pub fn set_env(plan: &mut BoxPlan, key: &str, value: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        plan.args.push("--setenv".into());
+        plan.args.push(key.into());
+        plan.args.push(value.into());
+    }
+    plan.env.push((key.into(), value.into()));
+}
+
+/// A ready-to-spawn boxed command for the current platform.
+pub fn spawn_command(plan: &BoxPlan, command: &[String]) -> std::process::Command {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = std::process::Command::new("bwrap");
+        cmd.args(argv(plan, command));
+        cmd
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macbox::spawn_command(plan, command)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (plan, command);
+        std::process::Command::new("false")
+    }
+}
+
+/// Let a boxed command reach the host proxy. Linux forwards inside the box
+/// relay (nothing to do here); macOS starts a host loopback listener on a
+/// random port and allows only that port in the sandbox profile.
+#[cfg(target_os = "macos")]
+pub fn attach_proxy(
+    plan: &mut BoxPlan,
+    socket_path: &Path,
+) -> std::io::Result<Option<crate::proxy::TcpForward>> {
+    let forward = crate::proxy::forward_tcp(socket_path)?;
+    plan.proxy_port = Some(forward.port);
+    plan.ca_file = Some(socket_path.with_file_name("ca.pem"));
+    if let Some(path) = &plan.profile_file {
+        let base = std::fs::read_to_string(path)?;
+        let rules = format!(
+            "(allow network-outbound (remote tcp \"localhost:{}\"))\n",
+            forward.port
+        );
+        std::fs::write(path, format!("{base}{rules}"))?;
+    }
+    Ok(Some(forward))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn attach_proxy(
+    _plan: &mut BoxPlan,
+    _socket_path: &Path,
+) -> std::io::Result<Option<crate::proxy::TcpForward>> {
+    Ok(None)
 }
 
 pub fn argv(plan: &BoxPlan, command: &[String]) -> Vec<String> {
@@ -42,6 +118,7 @@ pub fn argv(plan: &BoxPlan, command: &[String]) -> Vec<String> {
 
 /// Build the mount plan. Hidden secret paths are replaced inside the box by
 /// read-only decoy files containing the session canary token.
+#[cfg(target_os = "linux")]
 pub fn plan(
     policy: &Policy,
     home: &Path,
@@ -417,10 +494,14 @@ pub fn plan(
         home,
         project,
         agent: agent.map(str::to_string),
+        env: Vec::new(),
+        profile_file: None,
+        proxy_port: None,
+        ca_file: None,
     })
 }
 
-fn under_writable(project: &Path, path: &Path, writable: &[String]) -> bool {
+pub(crate) fn under_writable(project: &Path, path: &Path, writable: &[String]) -> bool {
     let Ok(rel) = path.strip_prefix(project) else {
         return false;
     };
@@ -430,6 +511,7 @@ fn under_writable(project: &Path, path: &Path, writable: &[String]) -> bool {
         .any(|w| w == "." || rel == *w || rel.starts_with(&format!("{w}/")))
 }
 
+#[cfg(target_os = "linux")]
 fn prepare_decoy(
     base: &Path,
     idx: usize,
@@ -452,6 +534,7 @@ fn prepare_decoy(
     Ok(p)
 }
 
+#[cfg(target_os = "linux")]
 fn protect_missing(
     args: &mut Vec<String>,
     placeholders: &mut Vec<PathBuf>,
@@ -487,7 +570,8 @@ fn protect_missing(
     args.push(path.to_string_lossy().into_owned());
 }
 
-fn looks_like_dir_pattern(path: &Path, project: &Path) -> bool {
+#[cfg(target_os = "linux")]
+pub(crate) fn looks_like_dir_pattern(path: &Path, project: &Path) -> bool {
     let rel = path
         .strip_prefix(project)
         .unwrap_or(path)
@@ -508,7 +592,7 @@ fn looks_like_dir_pattern(path: &Path, project: &Path) -> bool {
 
 /// Expand a protected pattern (exact or with simple `*` / `**`) into existing
 /// paths, or the path to mask when it is missing.
-fn resolve_protected(project: &Path, pat: &str) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn resolve_protected(project: &Path, pat: &str) -> Result<Vec<PathBuf>, String> {
     if pat.contains('*') {
         if let Some(prefix) = pat.split('*').next() {
             let base = prefix.trim_end_matches('/');
@@ -619,6 +703,7 @@ pub fn cleanup_placeholders(placeholders: &[PathBuf]) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn absolute(p: &Path) -> Result<PathBuf, String> {
     if p.is_absolute() {
         Ok(p.to_path_buf())
@@ -633,6 +718,7 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn plan_has_box_isolates_secrets_and_protects_files() {
         let d = tempfile::tempdir().unwrap();
@@ -738,6 +824,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn narrowed_writable_keeps_project_read_only_and_opens_only_subfolder() {
         let d = tempfile::tempdir().unwrap();

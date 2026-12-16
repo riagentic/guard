@@ -5,7 +5,8 @@ mkdir -p notes src
 printf 'plan\n' > notes/todo.txt
 cp notes/todo.txt notes/todo.bak
 mv notes/todo.bak notes/done.txt
-sed -i 's/plan/done/' notes/done.txt
+sed 's/plan/done/' notes/done.txt > notes/done.tmp
+mv notes/done.tmp notes/done.txt
 grep -qx done notes/done.txt
 rm notes/todo.txt
 cat > src/hello.py <<'HELLO'

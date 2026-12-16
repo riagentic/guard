@@ -13,7 +13,7 @@ use crate::snapshot;
 use crate::util::TempDir;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -97,7 +97,7 @@ pub fn execute(
         .map_err(|e| format!("guard: approvals (fail closed): {e}"))?,
     );
 
-    let plan = boxargs::plan(
+    let mut plan = boxargs::plan(
         policy,
         &home,
         &project,
@@ -172,22 +172,49 @@ pub fn execute(
         }
     };
 
-    // Relay command inside the box.
-    let mut command: Vec<String> = vec![
-        guard_exe.to_string_lossy().into_owned(),
-        "__relay".into(),
-        "--socket".into(),
-        "/run/guard/proxy.sock".into(),
-        "--approve-socket".into(),
-        "/run/guard/approve.sock".into(),
-    ];
-    for w in &plan.writable_dirs {
-        command.push("--allow-write".into());
-        command.push(w.to_string_lossy().into_owned());
-    }
-    command.push("--".into());
-    command.extend(opts.agent.iter().cloned());
-    let argv = boxargs::argv(&plan, &command);
+    let _tcp_forward = match boxargs::attach_proxy(&mut plan, &socket_path) {
+        Ok(f) => f,
+        Err(e) => {
+            if let Some(p) = pending.take() {
+                p.discard();
+            }
+            proxy.stop();
+            boxargs::cleanup_placeholders(&plan.placeholders);
+            return Err(format!("guard: network gate forwarder failed: {e}"));
+        }
+    };
+
+    // Inside the box: Linux runs the relay (seccomp exec gate, in-box
+    // loopback forwarder); macOS runs the agent directly under sandbox-exec
+    // with the host forwarder and clean environment.
+    #[cfg(target_os = "linux")]
+    let command: Vec<String> = {
+        let mut command: Vec<String> = vec![
+            guard_exe.to_string_lossy().into_owned(),
+            "__relay".into(),
+            "--socket".into(),
+            "/run/guard/proxy.sock".into(),
+            "--approve-socket".into(),
+            "/run/guard/approve.sock".into(),
+        ];
+        for w in &plan.writable_dirs {
+            command.push("--allow-write".into());
+            command.push(w.to_string_lossy().into_owned());
+        }
+        command.push("--".into());
+        command.extend(opts.agent.iter().cloned());
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let command: Vec<String> = {
+        let _ = guard_exe;
+        opts.agent.clone()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let command: Vec<String> = {
+        let _ = guard_exe;
+        opts.agent.clone()
+    };
 
     if let Err(e) = recorder.start(&recorded_agent, &project.to_string_lossy()) {
         if let Some(p) = pending.take() {
@@ -198,8 +225,8 @@ pub fn execute(
         return Err(e);
     }
 
-    let child = Command::new("bwrap")
-        .args(&argv)
+    let mut box_cmd = boxargs::spawn_command(&plan, &command);
+    let child = box_cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -213,9 +240,12 @@ pub fn execute(
             boxargs::cleanup_placeholders(&plan.placeholders);
             proxy.stop();
             let _ = recorder.finish(127, &[], "");
-            return Err(format!(
-                "guard: cannot start bubblewrap (bwrap): {e} (fail closed)"
-            ));
+            let what = if cfg!(target_os = "linux") {
+                "bubblewrap (bwrap)"
+            } else {
+                "the macOS sandbox (sandbox-exec)"
+            };
+            return Err(format!("guard: cannot start {what}: {e} (fail closed)"));
         }
     };
 

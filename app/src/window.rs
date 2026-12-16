@@ -210,6 +210,7 @@ fn accept_loop(listener: UnixListener, shared: Arc<Shared>) {
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
                 let shared = shared.clone();
                 std::thread::spawn(move || {
                     let _ = handle_connection(stream, shared);

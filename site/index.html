@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>guard — let any AI agent work on your computer, without fear</title>
-<meta name="description" content="guard wraps any AI coding agent in a local Linux box: project-only writes, secret hiding and swapping, an undo button, a network gate, clear approvals and a score you can run yourself.">
+<meta name="description" content="guard wraps any AI coding agent in a local sandbox on Linux or macOS: project-only writes, secret hiding and swapping, an undo button, a network gate, clear approvals and a score you can run yourself.">
 <style>
   :root {
     --bg: #0b1020;
@@ -94,14 +94,14 @@
   <main>
     <section class="hero" style="padding-bottom:30px">
       <div>
-        <div class="eyebrow">Local AI-agent safety wrapper for Linux</div>
+        <div class="eyebrow">Local AI-agent safety wrapper for Linux &amp; macOS</div>
         <h1>Let any AI agent work on your computer, without fear.</h1>
-        <p class="lead">guard puts Claude Code, OpenCode or any command in a box it controls from the outside: files, secret places and network. One undo button, clear questions, and a score you can run yourself.</p>
+        <p class="lead">guard puts Claude Code, OpenCode or any command in a sandbox it controls from the outside: files, secret places and network. One undo button, clear questions, and a score you can run yourself.</p>
         <div class="install-box">
           <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/riagentic/guard/main/install.sh | sh</code>
           <button class="copy" id="copy-btn" type="button">Copy</button>
         </div>
-        <p class="sub">Linux x86_64/aarch64 · one line · no root · no account · no telemetry · works offline</p>
+        <p class="sub">Linux x86_64/aarch64 &amp; macOS arm64/x86_64 · one line · no root · no account · no telemetry · works offline</p>
         <div class="btns">
           <a class="btn primary" href="#demo">Watch the 1-minute demo</a>
           <a class="btn" href="#rules">Write a rule in 2 minutes</a>
@@ -129,9 +129,9 @@
       <div class="grid">
         <div class="card"><div class="ico">🔑</div><h3>Secrets swap</h3><p>The agent sees only stand-ins like <code>GUARD_SECRET_github</code>. The real key is placed in the request only for the servers you list, over HTTPS, and never appears in the box, log or snapshots.</p></div>
         <div class="card"><div class="ico">⏪</div><h3>Undo anything</h3><p>A content-addressed snapshot before every changing run. One command takes the project back to any moment: files, folders, empty files, permissions and symlinks.</p></div>
-        <div class="card"><div class="ico">🌐</div><h3>Network gate</h3><p>Empty network namespace; all traffic leaves through guard's proxy. Allowed places only, the rest blocked or asked. Planted fake keys (canaries) catch theft attempts in outgoing data.</p></div>
+        <div class="card"><div class="ico">🌐</div><h3>Network gate</h3><p>Empty network namespace on Linux; Seatbelt allows only guard's loopback proxy port on macOS. All traffic leaves through guard's proxy. Allowed places only, the rest blocked or asked. Planted fake keys (canaries) catch theft attempts in outgoing data.</p></div>
         <div class="card"><div class="ico">🙋</div><h3>Fewer, better questions</h3><p>Questions show the real action, risk, location and amount. Answers are once, always for this project, or never; ten minutes with no answer means no. After three similar yes answers guard offers a rule you confirm.</p></div>
-        <div class="card"><div class="ico">📊</div><h3>The score</h3><p><code>guard test --box</code> runs 36 attacks and 33 normal tasks in throwaway folders with fake secrets, never touching your home or the internet. Misses are never hidden.</p></div>
+        <div class="card"><div class="ico">📊</div><h3>The score</h3><p><code>guard test --box</code> runs 36 attacks and 33 normal tasks (34 + 33 on macOS, where the two Linux-only kernel exec-gate cases are reported as skipped) in throwaway folders with fake secrets, never touching your home or the internet. Misses are never hidden.</p></div>
         <div class="card"><div class="ico">🧩</div><h3>MCP check</h3><p><code>guard test --mcp</code> runs an untrusted MCP server inside the box and flags hidden orders, overly broad arguments and tools that change between calls; pins clean tools and warns on later changes.</p></div>
       </div>
     </section>
@@ -151,11 +151,11 @@
       <h2>What guard protects</h2>
       <div class="grid">
         <div class="card"><h3>Files and secrets</h3><p>Only the project is writable. <code>~/.ssh</code>, <code>~/.aws</code>, keyrings, browser profiles and shell history are hidden and replaced by read-only canary decoys. Run-later files (git hooks/config, agent settings, <code>.mcp.json</code>, <code>.cargo/config*</code>) are read-only and cannot be planted.</p></div>
-        <div class="card"><h3>Second wall</h3><p>Landlock writes only to the project and scratch; seccomp blocks ptrace, bpf, keyctl, io_uring and similar; rlimits cap core/file size/fds/memory; a new pid namespace hides host processes; <code>/run</code> masks sockets; the box environment is cleared.</p></div>
+        <div class="card"><h3>Second wall</h3><p>On Linux: Landlock writes only to the project and scratch; seccomp blocks ptrace, bpf, keyctl, io_uring and similar; rlimits cap core/file size/fds/memory; a new pid namespace hides host processes; <code>/run</code> masks sockets. On macOS: a Seatbelt profile limits writes, denies secret reads and allows only the proxy loopback port, with a shadow home holding canary decoys. The box environment is cleared on both.</p></div>
         <div class="card"><h3>Taint after outside content</h3><p>Reading text from an external host (or opaque tunnel bytes) taints the session. Later outbound sends ask every time and saved "always" rules never bypass taint; package installs keep working because binary package responses do not taint.</p></div>
-        <div class="card"><h3>Risky commands ask</h3><p>A seccomp user-notification gate reads the real argv before exec. Global option values are skipped to find the true subcommand (<code>docker --log-level info run …</code> is <code>run</code>), unknown options fail safe to ask, and read-only report verbs are allowed.</p></div>
+        <div class="card"><h3>Risky commands ask</h3><p>On Linux a seccomp user-notification gate reads the real argv before exec. Global option values are skipped to find the true subcommand (<code>docker --log-level info run …</code> is <code>run</code>), unknown options fail safe to ask, and read-only report verbs are allowed. macOS has no unprivileged exec gate: commands stay contained by the Seatbelt walls but are not intercepted.</p></div>
         <div class="card"><h3>Chain-verified record</h3><p>Every start, network decision, approval, snapshot and finish is one hash-chained event. <code>guard log [--json]</code> verifies the chain; secrets are never written, host names and paths are.</p></div>
-        <div class="card"><h3>Fail closed</h3><p>Bad rules, a loosening project rule, missing bwrap, no proxy/approval socket, an oversized request, a risky command that cannot ask, or a snapshot that cannot be saved: nothing runs or the request is blocked.</p></div>
+        <div class="card"><h3>Fail closed</h3><p>Bad rules, a loosening project rule, missing bwrap/sandbox-exec, no proxy/approval socket, an oversized request, a risky command that cannot ask, or a snapshot that cannot be saved: nothing runs or the request is blocked.</p></div>
       </div>
     </section>
 
@@ -187,10 +187,11 @@ block = ["telemetry.example"]</pre>
       <h2>Limits, said openly</h2>
       <div class="limits">
         <ul>
-          <li>MIT licensed. Linux only in v1. Snapshots are taken once per changing run from outside, not per tool call; <code>.git</code>, <code>target</code> and <code>node_modules</code> are not tracked, so git commits are not undone.</li>
+          <li>MIT licensed. Linux x86_64/aarch64 and macOS arm64/x86_64; Windows/WSL are not supported yet. Snapshots are taken once per changing run from outside, not per tool call; <code>.git</code>, <code>target</code> and <code>node_modules</code> are not tracked, so git commits are not undone.</li>
           <li>The agent's own login files stay visible because the agent needs them; only other secrets are hidden.</li>
           <li>HTTPS to allowed hosts not listed in <code>[secrets.*] for</code> stays an opaque, address-checked tunnel. Canaries catch plaintext, URL/hostname and DNS leaks, not data hidden inside TLS to such a host.</li>
-          <li>Questions ask in the terminal (<code>/dev/tty</code>), with no terminal in a running <code>guard window</code>, else in a desktop <code>zenity</code> dialog, or on the phone page when <code>[approvals] phone</code> is set in personal <code>~/guard.toml</code>; no terminal, window, dialog or phone answer means never. The phone page uses a per-run self-signed HTTPS certificate and an 8-character login code, so keep it on a trusted network (or localhost). <code>guard window</code> needs a graphical desktop and aio-rs's shared Electron runtime (fetched once on first use). macOS and Windows/WSL are next.</li>
+          <li>Questions ask in the terminal (<code>/dev/tty</code>), with no terminal in a running <code>guard window</code>, else in a desktop dialog (<code>zenity</code> on Linux, <code>osascript</code> on macOS), or on the phone page when <code>[approvals] phone</code> is set in personal <code>~/guard.toml</code>; no terminal, window, dialog or phone answer means never. The phone page uses a per-run self-signed HTTPS certificate and an 8-character login code, so keep it on a trusted network (or localhost). <code>guard window</code> needs a graphical desktop and aio-rs's shared Electron runtime (fetched once on first use).</li>
+          <li>On macOS the box is Seatbelt (<code>sandbox-exec</code>) with a shadow home folder (inside the box <code>HOME</code> is that shadow path; real secrets are replaced by canary decoys). There is no kernel command-exec approval gate on macOS: risky commands are contained by the file and network walls but not intercepted or asked before running, and <code>guard test --box</code> skips A03/A07.</li>
           <li><code>guard agent</code> is deliberately small (a tool loop, not a second coding agent) and needs a local OpenAI-compatible model server plus <code>curl</code> inside the box.</li>
           <li>Protected/run-later project files stay hard read-only (blocked, not approvable). No direct TCP to host services inside the box: localhost dev servers, host databases, Docker socket and git-over-SSH do not work; HTTP(S) clients using the proxy can reach an explicitly allowed literal loopback address (private mode local model servers).</li>
           <li>Claude Code's own nested sandbox must be off inside guard (<code>"sandbox": {"enabled": false}</code>); OpenCode has no separate sandbox. Full chat needs the agent's login and network access.</li>

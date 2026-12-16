@@ -82,6 +82,85 @@ impl Drop for ProxyHandle {
     }
 }
 
+/// A host-side loopback TCP listener that forwards to the proxy Unix socket.
+/// macOS cannot bind-mount the socket into the box, so the boxed command
+/// reaches the proxy over 127.0.0.1:<port> and the sandbox allows only that
+/// port; Linux uses the in-box relay instead.
+pub struct TcpForward {
+    pub port: u16,
+    stop: Arc<AtomicBool>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl TcpForward {
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.accept.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for TcpForward {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn forward_tcp(socket_path: &Path) -> io::Result<TcpForward> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let path = socket_path.to_path_buf();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let accept = std::thread::spawn(move || {
+        while !stop_thread.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let path = path.clone();
+                    std::thread::spawn(move || {
+                        let _ = forward_to_unix(stream, &path);
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    Ok(TcpForward {
+        port,
+        stop,
+        accept: Some(accept),
+    })
+}
+
+fn forward_to_unix(mut tcp: TcpStream, socket: &Path) -> io::Result<()> {
+    let mut unix = match UnixStream::connect(socket) {
+        Ok(u) => u,
+        Err(_) => {
+            let _ = tcp.write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nproxy socket unreachable\n",
+            );
+            return Ok(());
+        }
+    };
+    let _ = tcp.set_nodelay(true);
+    let mut tcp2 = tcp.try_clone()?;
+    let mut unix2 = unix.try_clone()?;
+    let t = std::thread::spawn(move || {
+        let _ = io::copy(&mut tcp2, &mut unix2);
+        let _ = unix2.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = io::copy(&mut unix, &mut tcp);
+    let _ = tcp.shutdown(std::net::Shutdown::Write);
+    let _ = t.join();
+    Ok(())
+}
+
 struct Ca {
     issuer: Mutex<Issuer<'static, KeyPair>>,
     pem: String,
@@ -240,12 +319,17 @@ pub fn start(
         while !stop_thread.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let policy = policy.clone();
                     let scanner = scanner.clone();
                     let events = events.clone();
                     let tls = tls.clone();
                     std::thread::spawn(move || {
-                        let _ = handle_client(stream, &policy, &scanner, &events, &tls);
+                        if let Err(e) = handle_client(stream, &policy, &scanner, &events, &tls)
+                            && std::env::var_os("GUARD_DEBUG").is_some()
+                        {
+                            eprintln!("guard proxy: {e}");
+                        }
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -1738,6 +1822,7 @@ mod tests {
             while !stop2.load(Ordering::SeqCst) {
                 match srv.accept() {
                     Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
                         let mut buf = [0u8; 4096];
                         let n = s.read(&mut buf).unwrap_or(0);
                         if let Ok(mut v) = hits2.lock() {
@@ -2000,6 +2085,7 @@ mod tests {
             while !stop2.load(Ordering::SeqCst) {
                 match srv.accept() {
                     Ok((tcp, _)) => {
+                        let _ = tcp.set_nonblocking(false);
                         let _ = tcp.set_read_timeout(Some(Duration::from_millis(80)));
                         let mut buf = [0u8; 2048];
                         let n = (&tcp).read(&mut buf).unwrap_or(0);
@@ -2142,6 +2228,7 @@ mod tests {
             while !stop2.load(Ordering::SeqCst) {
                 match srv.accept() {
                     Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
                         let mut buf = [0u8; 8192];
                         let n = (&s).read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]).into_owned();

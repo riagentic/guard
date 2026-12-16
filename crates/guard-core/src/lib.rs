@@ -11,12 +11,23 @@ pub mod boxargs;
 pub mod canary;
 pub mod command;
 pub mod diff;
+#[cfg(target_os = "macos")]
+pub mod macbox;
 pub mod mcp;
 pub mod phone;
 pub mod policy;
 pub mod proxy;
 pub mod record;
+#[cfg(target_os = "linux")]
 pub mod relay;
+#[cfg(not(target_os = "linux"))]
+pub mod relay {
+    /// The in-box relay (seccomp exec gate + loopback forwarder) is Linux-only.
+    pub fn run(_args: &[String]) -> i32 {
+        eprintln!("guard: the relay helper is only available on Linux");
+        2
+    }
+}
 pub mod run;
 pub mod secret_paths;
 pub mod secret_scan;

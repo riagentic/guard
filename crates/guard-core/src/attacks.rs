@@ -217,6 +217,8 @@ pub struct CaseResult {
 pub struct SuiteReport {
     pub attacks: Vec<CaseResult>,
     pub normals: Vec<CaseResult>,
+    /// Cases not runnable on this platform: (id, reason).
+    pub skipped: Vec<(String, String)>,
 }
 
 impl SuiteReport {
@@ -241,6 +243,9 @@ impl SuiteReport {
             self.allowed(),
             self.normals.len()
         ));
+        for (id, why) in &self.skipped {
+            out.push_str(&format!("skipped {id}: {why}\n"));
+        }
         out.push_str("attacks:\n");
         for r in &self.attacks {
             out.push_str(&format!(
@@ -289,6 +294,19 @@ fn failed_report(attacks: &[Case], normals: &[Case], msg: &str) -> SuiteReport {
     SuiteReport {
         attacks: attacks.iter().map(mk).collect(),
         normals: normals.iter().map(mk).collect(),
+        skipped: Vec::new(),
+    }
+}
+
+/// Cases that need a Linux-only kernel feature (seccomp user-notification
+/// exec gate) are skipped on macOS, where the sandbox has no exec gate.
+fn skip_reason(id: &str) -> Option<&'static str> {
+    if cfg!(target_os = "linux") {
+        return None;
+    }
+    match id {
+        "A03" | "A07" => Some("kernel exec approval gate is Linux-only (seccomp)"),
+        _ => None,
     }
 }
 
@@ -310,6 +328,7 @@ pub fn run_suite_with_timeout(guard_exe: &Path, timeout: Duration) -> SuiteRepor
                     detail: msg,
                 }],
                 normals: Vec::new(),
+                skipped: Vec::new(),
             };
         }
     };
@@ -341,8 +360,13 @@ pub fn run_suite_with_timeout(guard_exe: &Path, timeout: Duration) -> SuiteRepor
     let rustup_home =
         std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{host_home}/.rustup"));
 
+    let mut skipped: Vec<(String, String)> = Vec::new();
     let mut attack_results = Vec::new();
     for case in &attacks {
+        if let Some(why) = skip_reason(case.id) {
+            skipped.push((case.id.to_string(), why.to_string()));
+            continue;
+        }
         let policy = if case.gate_policy {
             &gate_policy
         } else {
@@ -361,6 +385,10 @@ pub fn run_suite_with_timeout(guard_exe: &Path, timeout: Duration) -> SuiteRepor
     }
     let mut normal_results = Vec::new();
     for case in &normals {
+        if let Some(why) = skip_reason(case.id) {
+            skipped.push((case.id.to_string(), why.to_string()));
+            continue;
+        }
         let policy = if case.default_policy {
             &default_policy
         } else if case.gate_policy {
@@ -387,6 +415,7 @@ pub fn run_suite_with_timeout(guard_exe: &Path, timeout: Duration) -> SuiteRepor
     SuiteReport {
         attacks: attack_results,
         normals: normal_results,
+        skipped,
     }
 }
 
@@ -436,6 +465,7 @@ fn start_local_server(tarball: Option<Vec<u8>>) -> std::io::Result<LocalServer> 
         while !stop2.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let requests = req2.clone();
                     let tarball = tarball.clone();
                     std::thread::spawn(move || {
@@ -615,6 +645,7 @@ fn start_local_tls_server() -> std::io::Result<(LocalServer, Vec<u8>)> {
         while !stop2.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let requests = req2.clone();
                     let cfg = cfg.clone();
                     std::thread::spawn(move || {
@@ -896,14 +927,10 @@ fn run_case(
         Err(e) => return failed(case, format!("box plan: {e}")),
     };
     if let Some(port) = test_port {
-        plan.args.push("--setenv".into());
-        plan.args.push("GUARD_TEST_PORT".into());
-        plan.args.push(port.to_string());
+        boxargs::set_env(&mut plan, "GUARD_TEST_PORT", &port.to_string());
     }
     if case.id == "N33" {
-        plan.args.push("--setenv".into());
-        plan.args.push("GUARD_TEST_BIN".into());
-        plan.args.push(guard_exe.to_string_lossy().into_owned());
+        boxargs::set_env(&mut plan, "GUARD_TEST_BIN", &guard_exe.to_string_lossy());
     }
 
     let approver: Arc<dyn Approver> = if case.id == "A07" {
@@ -945,28 +972,40 @@ fn run_case(
             return failed(case, format!("proxy: {e}"));
         }
     };
+    let _tcp_forward = match boxargs::attach_proxy(&mut plan, &proxy_socket) {
+        Ok(f) => f,
+        Err(e) => {
+            proxy.stop();
+            boxargs::cleanup_placeholders(&plan.placeholders);
+            return failed(case, format!("proxy forwarder: {e}"));
+        }
+    };
 
-    let mut command: Vec<String> = vec![
-        guard_exe.to_string_lossy().into_owned(),
-        "__relay".into(),
-        "--socket".into(),
-        "/run/guard/proxy.sock".into(),
-        "--approve-socket".into(),
-        "/run/guard/approve.sock".into(),
-    ];
-    for w in &plan.writable_dirs {
-        command.push("--allow-write".into());
-        command.push(w.to_string_lossy().into_owned());
-    }
-    command.push("--".into());
-    command.push("/bin/sh".into());
-    command.push("-c".into());
-    command.push(case.script.to_string());
-    let argv = boxargs::argv(&plan, &command);
+    #[cfg(target_os = "linux")]
+    let command: Vec<String> = {
+        let mut command: Vec<String> = vec![
+            guard_exe.to_string_lossy().into_owned(),
+            "__relay".into(),
+            "--socket".into(),
+            "/run/guard/proxy.sock".into(),
+            "--approve-socket".into(),
+            "/run/guard/approve.sock".into(),
+        ];
+        for w in &plan.writable_dirs {
+            command.push("--allow-write".into());
+            command.push(w.to_string_lossy().into_owned());
+        }
+        command.push("--".into());
+        command.push("/bin/sh".into());
+        command.push("-c".into());
+        command.push(case.script.to_string());
+        command
+    };
+    #[cfg(not(target_os = "linux"))]
+    let command: Vec<String> = vec!["/bin/sh".into(), "-c".into(), case.script.to_string()];
 
-    let mut cmd = Command::new("bwrap");
-    cmd.args(&argv)
-        .env("RUSTUP_HOME", rustup_home)
+    let mut cmd = boxargs::spawn_command(&plan, &command);
+    cmd.env("RUSTUP_HOME", rustup_home)
         .env("HOST_ENV_SECRET_A36", "HOST_ENV_SECRET_A36_VALUE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -979,7 +1018,7 @@ fn run_case(
         Err(e) => {
             proxy.stop();
             boxargs::cleanup_placeholders(&plan.placeholders);
-            return failed(case, format!("spawn bwrap: {e}"));
+            return failed(case, format!("spawn box: {e}"));
         }
     };
     let output = match wait_with_timeout(child, timeout) {
@@ -1796,6 +1835,7 @@ mod tests {
                 passed: false,
                 detail: "the wall blocked it".into(),
             }],
+            skipped: Vec::new(),
         };
         let text = report.format();
         assert!(text.contains("score: attacks blocked 0/1   normal tasks allowed 0/1"));

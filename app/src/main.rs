@@ -703,10 +703,8 @@ fn run_sandboxed_mcp(
     .map_err(|e| (1, format!("guard test --mcp: box plan (fail closed): {e}")))?;
     let mut full = vec![command.to_string()];
     full.extend(args.iter().cloned());
-    let argv = guard_core::boxargs::argv(&plan, &full);
     let _ = dirs;
-    let mut cmd = std::process::Command::new("bwrap");
-    cmd.args(&argv);
+    let cmd = guard_core::boxargs::spawn_command(&plan, &full);
     let report = guard_core::mcp::check_server_with_command(
         cmd,
         command,

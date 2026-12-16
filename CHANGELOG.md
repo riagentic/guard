@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- macOS support (arm64 and x86_64): `guard run`, `guard agent`, `guard test --box`,
+  `guard test --mcp`, snapshots/undo, encrypted secrets swap, approvals and the desktop window
+  build and run with a built-in Seatbelt (`sandbox-exec`) sandbox: writes limited to the project
+  (or narrowed writable folders), temp folders and agent state; real secret paths denied and
+  replaced by canary decoys in a shadow home folder (box `HOME`); outbound network only to a
+  loopback port forwarded to guard's proxy; clean environment via `env -i`. APFS `clonefile`
+  reflinks for snapshots, `osascript` desktop approval dialogs when there is no terminal or
+  window, `shasum`/base64 test fallbacks, and portable tests. macOS has no unprivileged
+  command-exec notification, so risky command approvals stay Linux-only: `guard test --box`
+  skips A03/A07 on macOS and prints them as skipped (34/34 attacks + 33/33 normal tasks there,
+  36/36 + 33/33 on Linux). `install.sh` accepts Darwin and fetches `apple-darwin` tarballs;
+  `release.yml` builds both macOS architectures; new `.github/workflows/ci.yml` runs fmt,
+  clippy, unit tests and the box suite on Linux and macOS.
 - Rule packs: `packs = [...]` in `guard.toml` selects built-in `web`, `rust`, `python`, `data`
   and `strict` packs, or community pack files in `~/.config/guard/packs/` (personal) and
   `.guard/packs/` (project, tightening only). `guard packs [show <name>]` lists and shows them.
@@ -10,8 +23,9 @@
   (`localhost`/`127.0.0.1`/`::1`) and `servers = [...]` company hosts; project files may only
   tighten it. `strict` pack enables private mode and protects CI files.
 - Desktop approval dialog when `guard run` has no terminal: `zenity` lists Allow once /
-  Always for this project / Never with a 10-minute timeout and defaults to Never. Terminal
-  still wins when `/dev/tty` exists; missing zenity, cancel or timeout still means Never.
+  Always for this project / Never with a 10-minute timeout and defaults to Never (on macOS an
+  `osascript` dialog does the same). Terminal still wins when `/dev/tty` exists; missing dialog
+  tool, cancel or timeout still means Never.
 - Built-in local agent `guard agent [--url URL] [--model NAME] [--max-steps N] <task…>`: a
   small OpenAI-compatible tool loop (`read_file`, `write_file`, `list_dir`, `run_command`)
   inside a normal guarded session (box, proxy, approvals, record, undo). Defaults to Ollama's

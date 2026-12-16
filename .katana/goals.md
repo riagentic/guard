@@ -7,4 +7,4 @@
 - Step 5 adds secrets swap: encrypted store, `guard secret`, in-box stand-ins, TLS opening only for listed secret hosts with a CA trusted only inside the box.
 - Step 6 adds approval questions (once/always for this project/never, exact rules, 10-minute timeout, 3-yes confirmation), taint after external reads, risky-command approvals via seccomp user notification, MCP checks/pinning (`guard test --mcp`), and a clean box environment.
 - Step 7 makes v1 publishable: one-line installer + release workflow, landing page, one-minute demo video, measured v1 checks (offline run+undo, zero normal questions, documented rule, <5% slowdown) and N32.
-- Step 8 (after v1): rule packs, private mode, desktop and phone approvals, `guard agent`, desktop window/tray with live record/snapshots/network/score and window approvals; macOS remains.
+- Step 8 (after v1): rule packs, private mode, desktop and phone approvals, `guard agent`, desktop window/tray with live record/snapshots/network/score and window approvals, and macOS support (Seatbelt box, shadow home, osascript approvals, APFS snapshot reflinks, darwin installer/release).

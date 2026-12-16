@@ -102,6 +102,7 @@ pub fn run(args: &[String]) -> i32 {
         while !stop_thread.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let sp = socket_path.clone();
                     std::thread::spawn(move || {
                         let _ = forward(stream, &sp);

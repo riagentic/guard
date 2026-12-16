@@ -331,6 +331,7 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>, cfg: Arc<ServerConfig
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, peer)) => {
+                let _ = stream.set_nonblocking(false);
                 if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                     active.fetch_sub(1, Ordering::SeqCst);
                     continue;
@@ -811,7 +812,7 @@ fn local_ipv4s() -> Vec<Ipv4Addr> {
         let mut cur = ifap;
         while !cur.is_null() {
             let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family == libc::AF_INET as u16 {
+            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as u16 == libc::AF_INET as u16 {
                 let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                 if !ip.is_loopback()
