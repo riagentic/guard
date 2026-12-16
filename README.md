@@ -1,6 +1,6 @@
 # guard
 
-**Let any AI agent work on your computer, without fear.** (working name)
+**Let any AI agent work on your computer, without fear.**
 
 `guard` wraps Claude Code, OpenCode or any command in a local Linux box it controls from the
 outside: files, secret places and network. No account, no telemetry, no internet needed.
@@ -10,13 +10,12 @@ score: attacks blocked 36/36   normal tasks allowed 32/32
 ```
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/OWNER/guard/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/riagentic/guard/main/install.sh | sh
 ```
 
 Linux x86_64/aarch64, one line, no root. The installer downloads the release tarball, verifies
 its SHA-256, checks the binary's version and puts it in `~/.local/bin`. Builds the project
 itself from a checkout: `cargo build --release -p guard-app && GUARD_BIN=target/release/guard ./install.sh`.
-The `OWNER` placeholder in the publish URL is replaced with the final repository when publishing;
 `scripts/v1-check.sh` tests this exact one-line flow against a local release server.
 
 ```sh
@@ -330,3 +329,7 @@ Layout: `crates/guard-core` is plain Rust (the small trusted part): `policy`, `b
 `tests/attacks/` and `tests/normal/` hold the readable scripts and notes. `install.sh`,
 `.github/workflows/release.yml` and `site/` are the release/landing assets; `demo/` holds the
 one-minute video sources.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -21,4 +21,4 @@ Rebuild from the repo root (needs Python 3 + Pillow, DejaVu fonts and ffmpeg):
 python3 demo/build.py target/release/guard site/guard-demo.mp4
 ```
 
-The `OWNER` placeholder in the shown install URL is replaced when the repository is published.
+The shown install URL points at `riagentic/guard`.

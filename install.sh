@@ -2,17 +2,17 @@
 # Install guard from a release tarball.
 #
 # One line:
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/guard/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/riagentic/guard/main/install.sh | sh
 #
 # Environment:
 #   GUARD_VERSION       release tag or version (default: latest release)
 #   GUARD_INSTALL_DIR   where to put the binary (default: ~/.local/bin)
-#   GUARD_REPO          GitHub owner/name (default: OWNER/guard)
+#   GUARD_REPO          GitHub owner/name (default: riagentic/guard)
 #   GUARD_DOWNLOAD_BASE override the release download folder (for mirrors/tests)
 #   GUARD_BIN           prebuilt binary to package locally instead of downloading
 set -eu
 
-REPO="${GUARD_REPO:-OWNER/guard}"
+REPO="${GUARD_REPO:-riagentic/guard}"
 INSTALL_DIR="${GUARD_INSTALL_DIR:-${HOME}/.local/bin}"
 VERSION="${GUARD_VERSION:-}"
 

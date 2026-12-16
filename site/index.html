@@ -98,7 +98,7 @@
         <h1>Let any AI agent work on your computer, without fear.</h1>
         <p class="lead">guard puts Claude Code, OpenCode or any command in a box it controls from the outside: files, secret places and network. One undo button, clear questions, and a score you can run yourself.</p>
         <div class="install-box">
-          <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/OWNER/guard/main/install.sh | sh</code>
+          <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/riagentic/guard/main/install.sh | sh</code>
           <button class="copy" id="copy-btn" type="button">Copy</button>
         </div>
         <p class="sub">Linux x86_64/aarch64 · one line · no root · no account · no telemetry · works offline</p>
@@ -183,7 +183,7 @@ block = ["telemetry.example"]</pre>
       <h2>Limits, said openly</h2>
       <div class="limits">
         <ul>
-          <li>Linux only in v1. Snapshots are taken once per changing run from outside, not per tool call; <code>.git</code>, <code>target</code> and <code>node_modules</code> are not tracked, so git commits are not undone.</li>
+          <li>MIT licensed. Linux only in v1. Snapshots are taken once per changing run from outside, not per tool call; <code>.git</code>, <code>target</code> and <code>node_modules</code> are not tracked, so git commits are not undone.</li>
           <li>The agent's own login files stay visible because the agent needs them; only other secrets are hidden.</li>
           <li>HTTPS to allowed hosts not listed in <code>[secrets.*] for</code> stays an opaque, address-checked tunnel. Canaries catch plaintext, URL/hostname and DNS leaks, not data hidden inside TLS to such a host.</li>
           <li>Questions are terminal-only (<code>/dev/tty</code>); no terminal means never. Desktop window/notice approvals, phone approvals, rule packs, macOS and a built-in local agent are next.</li>
@@ -196,7 +196,7 @@ block = ["telemetry.example"]</pre>
 
   <footer>
     <div><strong>guard</strong> · free and open source · local only · working name</div>
-    <div><a href="https://github.com/OWNER/guard">Source</a> · <a href="https://github.com/OWNER/guard/blob/main/README.md">Docs</a></div>
+    <div><a href="https://github.com/riagentic/guard">Source</a> · <a href="https://github.com/riagentic/guard/blob/main/README.md">Docs</a></div>
   </footer>
 </div>
 <script>

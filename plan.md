@@ -290,7 +290,7 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
   clean PASS/hidden FAIL inside the sandbox, and terminal pty approval once/always answering in
   `guard run`.
 
-## Step 7: publish v1 (built 2026-12-16; public push waits for Jiri)
+## Step 7: publish v1 (built and published 2026-12-16)
 
 - **One-line installer + release**: `install.sh` (POSIX sh) detects Linux x86_64/aarch64, resolves
   the latest GitHub release or takes `GUARD_VERSION`, downloads the release tarball and its
@@ -332,5 +332,5 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
   clippy `-D warnings` and fmt clean; `v1-check.sh` all checks pass.
 - **Version**: `1.0.0` in Cargo workspace/app/core crates + `aio.toml`, `CHANGELOG.md` added, tag
   `v1.0.0` on the release commit.
-- **Still waits for Jiri**: final project name, license, repo visibility and GitHub owner/repo
-  path (`OWNER/guard` placeholder in install URL/README/site) before pushing or publishing.
+- **Published**: name `guard`, MIT license (`LICENSE`), public repo `github.com/riagentic/guard`;
+  `OWNER` placeholders replaced and the demo video rebuilt with the real install URL.

@@ -251,7 +251,7 @@ def render_frame(t, scenes, out):
         ]):
             tw = draw.textlength(ln, font=f)
             draw.text(((W - tw) / 2, y), ln, font=f, fill=col)
-        cmd = "curl -fsSL https://raw.githubusercontent.com/OWNER/guard/main/install.sh | sh"
+        cmd = "curl -fsSL https://raw.githubusercontent.com/riagentic/guard/main/install.sh | sh"
         box_w = 900
         draw.rounded_rectangle([(W - box_w) / 2, 360, (W + box_w) / 2, 418], radius=12,
                                fill=(8, 13, 27), outline=LINE)
@@ -293,7 +293,7 @@ def main():
         {"kind": "title", "start": 0.0, "end": 4.0},
         {
             "kind": "terminal", "start": 4.0, "end": 12.0,
-            "cmd": "curl -fsSL https://raw.githubusercontent.com/OWNER/guard/main/install.sh | sh",
+            "cmd": "curl -fsSL https://raw.githubusercontent.com/riagentic/guard/main/install.sh | sh",
             "lines": [
                 "guard install: downloading guard 1.0.0 for x86_64",
                 "installed guard 1.0.0 to /home/you/.local/bin/guard",
