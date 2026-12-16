@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "guard"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aio-rs",
  "guard-core",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "guard-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aio-rs",
  "aio-rs-shell",
@@ -470,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "guard-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "libc",
  "rcgen",

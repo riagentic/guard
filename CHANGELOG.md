@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-16
 
 - macOS support (arm64 and x86_64): `guard run`, `guard agent`, `guard test --box`,
   `guard test --mcp`, snapshots/undo, encrypted secrets swap, approvals and the desktop window
