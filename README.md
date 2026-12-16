@@ -133,7 +133,9 @@ scripts/bench.sh target/release/guard     # slowdown only
 - **Questions and approvals.** `ask` network rules, tainted-session sends and risky commands
   open a question showing the real action, a risk label, where it happens and how much it does
   (not the agent's description). Answers are **once**, **always for this project** or **never**;
-  no terminal, EOF or ten minutes without an answer means **never** (fail closed). After three
+  guard asks in the terminal (`/dev/tty`) when there is one, otherwise in a desktop dialog
+  (`zenity`); no terminal, no desktop, EOF or ten minutes without an answer means **never**
+  (fail closed). After three
   similar yes answers guard offers a rule and only saves it if the user confirms. Rules are exact
   actions (method + host + path hash for HTTP, host:port for CONNECT, full argv for commands) and
   live per project under guard's data folder (`approvals/<project-key>.json`, `0700`/`0600`), not
@@ -203,8 +205,9 @@ guard --help | --version
   connection, request body up to 16 MiB); streaming responses pass through.
 - Secrets at rest use guard's encrypted file, not the desktop OS keyring (the key file is
   `~/.config/guard/secrets.key`, `0600`); boxed agents cannot read either file.
-- Questions are terminal-only (`/dev/tty`): no terminal means the answer is **never**, and
-  desktop window/notice approvals are step 8.
+- Questions ask in the terminal (`/dev/tty`) or, with no terminal, in a desktop `zenity` dialog
+  (needs `DISPLAY`/WAYLAND and zenity installed). No terminal and no desktop dialog means the
+  answer is **never**; approvals from the aio-rs window/tray and phone are still step 8.
 - Run-later/protected project files remain hard read-only inside the box: changes are blocked
   rather than approvable. Approval covers network asks, tainted sends and risky commands; the
   command gate reads argv through seccomp user notification while the box walls (mounts,

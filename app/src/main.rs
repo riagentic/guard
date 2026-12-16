@@ -172,7 +172,7 @@ fn cmd_run(
         agent: rest.to_vec(),
         snapshot_root: Some(dirs.data.join("snapshots")),
         approvals_root: Some(dirs.data.join("approvals")),
-        approver: std::sync::Arc::new(guard_core::approval::TerminalApprover),
+        approver: std::sync::Arc::new(guard_core::approval::AutoApprover),
     };
     match run::execute(&exe, &opts, &policy, &mut rec) {
         Ok(res) => {

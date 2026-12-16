@@ -16,10 +16,11 @@ use std::net::Shutdown;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(600);
 pub const RULE_AFTER: u32 = 3;
@@ -179,6 +180,170 @@ impl Approver for TerminalApprover {
             Self::ask_line(&prompt).as_deref(),
             Some("y" | "yes" | "a" | "always")
         )
+    }
+}
+
+/// Ask in a desktop dialog (`zenity`) when there is no terminal. Timeout,
+/// close, cancel, missing zenity or any unexpected output means **never**.
+pub struct DesktopApprover {
+    bin: PathBuf,
+    timeout: Duration,
+}
+
+impl Default for DesktopApprover {
+    fn default() -> Self {
+        Self {
+            bin: PathBuf::from("zenity"),
+            timeout: ASK_TIMEOUT,
+        }
+    }
+}
+
+impl DesktopApprover {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn run(&self, args: &[String]) -> Option<(i32, String)> {
+        // A script just written by another thread can briefly be ETXTBSY.
+        let mut tries = 0;
+        let mut child: Child = loop {
+            match Command::new(&self.bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        };
+        let deadline = Instant::now() + self.timeout + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        }?;
+        let mut out = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut out);
+        }
+        Some((status.code().unwrap_or(-1), out))
+    }
+
+    fn question_args(&self, q: &Question, repeats: u32) -> Vec<String> {
+        let mut text = q.prompt();
+        if repeats >= RULE_AFTER {
+            text.push_str(&format!(
+                "\n(you said yes {} times; choose 'Always for this project' to confirm a rule)",
+                repeats
+            ));
+        }
+        let secs = self.timeout.as_secs().clamp(1, 86400).to_string();
+        vec![
+            "--list".into(),
+            "--radiolist".into(),
+            "--title=guard approval".into(),
+            format!("--text={text}"),
+            "--column=Pick".into(),
+            "--column=Answer".into(),
+            "--hide-header".into(),
+            "--print-column=2".into(),
+            "--separator=,".into(),
+            "--no-markup".into(),
+            format!("--timeout={secs}"),
+            "FALSE".into(),
+            "Allow once".into(),
+            "FALSE".into(),
+            "Always for this project".into(),
+            "TRUE".into(),
+            "Never".into(),
+        ]
+    }
+}
+
+fn answer_from_desktop(status: i32, stdout: &str) -> Answer {
+    if status != 0 {
+        return Answer::Never;
+    }
+    match stdout.trim() {
+        "Allow once" => Answer::Once,
+        "Always for this project" => Answer::Always,
+        _ => Answer::Never,
+    }
+}
+
+impl Approver for DesktopApprover {
+    fn answer(&self, q: &Question, repeats: u32) -> Answer {
+        let args = self.question_args(q, repeats);
+        match self.run(&args) {
+            Some((status, out)) => answer_from_desktop(status, &out),
+            None => Answer::Never,
+        }
+    }
+
+    fn confirm_rule(&self, q: &Question) -> bool {
+        let secs = self.timeout.as_secs().clamp(1, 86400).to_string();
+        let text = format!(
+            "guard: you allowed this 3 times. Always allow `{}` for this project?",
+            q.action
+        );
+        let args = vec![
+            "--question".into(),
+            "--title=guard approval".into(),
+            format!("--text={text}"),
+            "--ok-label=Always allow".into(),
+            "--cancel-label=No".into(),
+            "--default-cancel".into(),
+            "--no-markup".into(),
+            format!("--timeout={secs}"),
+        ];
+        matches!(self.run(&args), Some((0, _)))
+    }
+}
+
+/// Terminal when `/dev/tty` is present, else a desktop dialog. Still fail
+/// closed: no terminal, no desktop or no answer means **never**.
+pub struct AutoApprover;
+
+impl AutoApprover {
+    fn has_terminal() -> bool {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .is_ok()
+    }
+}
+
+impl Approver for AutoApprover {
+    fn answer(&self, q: &Question, repeats: u32) -> Answer {
+        if Self::has_terminal() {
+            TerminalApprover.answer(q, repeats)
+        } else {
+            DesktopApprover::new().answer(q, repeats)
+        }
+    }
+
+    fn confirm_rule(&self, q: &Question) -> bool {
+        if Self::has_terminal() {
+            TerminalApprover.confirm_rule(q)
+        } else {
+            DesktopApprover::new().confirm_rule(q)
+        }
     }
 }
 
@@ -724,6 +889,69 @@ mod tests {
         );
         drop(handle);
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn desktop_choices_map_fail_closed() {
+        assert_eq!(answer_from_desktop(0, "Allow once\n"), Answer::Once);
+        assert_eq!(
+            answer_from_desktop(0, "Always for this project\n"),
+            Answer::Always
+        );
+        assert_eq!(answer_from_desktop(0, "Never\n"), Answer::Never);
+        assert_eq!(answer_from_desktop(0, "something else\n"), Answer::Never);
+        assert_eq!(answer_from_desktop(0, ""), Answer::Never);
+        assert_eq!(answer_from_desktop(1, "Allow once\n"), Answer::Never);
+        assert_eq!(answer_from_desktop(5, "Never\n"), Answer::Never);
+    }
+
+    #[test]
+    fn desktop_approver_runs_zenity_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let write_script = |name: &str, body: &str| -> PathBuf {
+            let p = d.path().join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        let q = question("network:d", false);
+        let once = DesktopApprover {
+            bin: write_script("zenity-once", "printf 'Allow once\\n'; exit 0"),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(once.answer(&q, 1), Answer::Once);
+        let always = DesktopApprover {
+            bin: write_script("zenity-always", "printf 'Always for this project\\n'"),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(always.answer(&q, 1), Answer::Always);
+        let timeout = DesktopApprover {
+            bin: write_script("zenity-timeout", "printf 'Never\\n'; exit 5"),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(timeout.answer(&q, 1), Answer::Never);
+        let missing = DesktopApprover {
+            bin: d.path().join("no-such-zenity"),
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(missing.answer(&q, 1), Answer::Never);
+        assert!(!missing.confirm_rule(&q));
+        let yes = DesktopApprover {
+            bin: write_script("zenity-yes", "exit 0"),
+            timeout: Duration::from_secs(5),
+        };
+        assert!(yes.confirm_rule(&q));
+        let no = DesktopApprover {
+            bin: write_script("zenity-no", "exit 1"),
+            timeout: Duration::from_secs(5),
+        };
+        assert!(!no.confirm_rule(&q));
+        let args = once.question_args(&q, 4);
+        assert!(args.iter().any(|a| a == "--radiolist"));
+        assert!(args.iter().any(|a| a == "--print-column=2"));
+        assert!(args.iter().any(|a| a == "--timeout=5"));
+        assert!(args.iter().any(|a| a.contains("you said yes 4 times")));
     }
 
     #[test]

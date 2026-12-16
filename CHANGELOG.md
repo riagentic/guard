@@ -9,6 +9,9 @@
   known cloud AI hosts and restricts the allowlist to local model servers
   (`localhost`/`127.0.0.1`/`::1`) and `servers = [...]` company hosts; project files may only
   tighten it. `strict` pack enables private mode and protects CI files.
+- Desktop approval dialog when `guard run` has no terminal: `zenity` lists Allow once /
+  Always for this project / Never with a 10-minute timeout and defaults to Never. Terminal
+  still wins when `/dev/tty` exists; missing zenity, cancel or timeout still means Never.
 
 ## 1.0.0 — 2026-12-16
 

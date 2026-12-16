@@ -356,3 +356,16 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
     filtering/cloud-AI block/local toggle/server validation, strict pack and project
     tightening rules; `cargo test --offline --workspace` and `guard test --box` pass.
   - Still open in step 8: window and tray, phone/desktop approvals, macOS, `guard agent`.
+- **Desktop approvals (done 2026-12-16)**:
+  - `DesktopApprover` in `approval.rs` asks with a `zenity --list --radiolist` dialog (Allow
+    once / Always for this project / Never, default Never, `--timeout=600`, `--no-markup`);
+    exit code 0 plus exact choice maps to an answer, anything else (cancel, timeout, missing
+    zenity, bad output, process overrun) maps to Never. `confirm_rule` uses a yes/no zenity
+    question defaulting to No.
+  - `AutoApprover` uses the terminal (`/dev/tty`) when it exists, else the desktop dialog;
+    wired into `guard run` in `app/src/main.rs`.
+  - Tests: unit tests for choice mapping, fake-zenity scripts for once/always/timeout/missing
+    binary/confirm, plus manual end-to-end from a no-tty session with a fake zenity: risky
+    command `docker run x` allowed once, executed inside the box, recorded as `ask:command`.
+  - `cargo test --offline --workspace` 65 passed; clippy `-D warnings` + fmt clean.
+  - Still open in step 8: window and tray, phone approvals, macOS, `guard agent`.

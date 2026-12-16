@@ -187,7 +187,7 @@ block = ["telemetry.example"]</pre>
           <li>MIT licensed. Linux only in v1. Snapshots are taken once per changing run from outside, not per tool call; <code>.git</code>, <code>target</code> and <code>node_modules</code> are not tracked, so git commits are not undone.</li>
           <li>The agent's own login files stay visible because the agent needs them; only other secrets are hidden.</li>
           <li>HTTPS to allowed hosts not listed in <code>[secrets.*] for</code> stays an opaque, address-checked tunnel. Canaries catch plaintext, URL/hostname and DNS leaks, not data hidden inside TLS to such a host.</li>
-          <li>Questions are terminal-only (<code>/dev/tty</code>); no terminal means never. Desktop window/notice approvals, phone approvals, macOS and a built-in local agent are next.</li>
+          <li>Questions ask in the terminal (<code>/dev/tty</code>) or, with no terminal, in a desktop <code>zenity</code> dialog; no terminal and no dialog means never. Window/tray and phone approvals, macOS and a built-in local agent are next.</li>
           <li>Protected/run-later project files stay hard read-only (blocked, not approvable). No direct TCP to host services inside the box: localhost dev servers, host databases, Docker socket and git-over-SSH do not work; HTTP(S) clients using the proxy can reach an explicitly allowed literal loopback address (private mode local model servers).</li>
           <li>Claude Code's own nested sandbox must be off inside guard (<code>"sandbox": {"enabled": false}</code>); OpenCode has no separate sandbox. Full chat needs the agent's login and network access.</li>
         </ul>
