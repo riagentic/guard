@@ -334,3 +334,25 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
   `v1.0.0` on the release commit.
 - **Published**: name `guard`, MIT license (`LICENSE`), public repo `github.com/riagentic/guard`;
   `OWNER` placeholders replaced and the demo video rebuilt with the real install URL.
+
+## Step 8: after v1 (started 2026-12-16)
+
+- **Rule packs + private mode (done 2026-12-16)**:
+  - `packs = ["web", "rust", "python", "data", "strict"]` in `guard.toml`; packs are parsed as
+    rule documents (network/files/private only; secrets/snapshots/packs refused inside a pack).
+    Personal pack files `~/.config/guard/packs/<name>.toml` override built-ins; project pack
+    files `.guard/packs/<name>.toml` only tighten (`strict` enables private mode and protects
+    `.github/**`, `Dockerfile`, `docker-compose.yml`, `.env`). `guard packs [show <name>]`
+    lists and shows built-in packs.
+  - Private mode: `[private] enabled = true` (default `local = true`, `servers = [...]`).
+    Blocks cloud AI hosts (`CLOUD_AI`: anthropic, openai, chatgpt, openrouter, deepseek,
+    gemini, mistral, groq, xai, together, cohere, perplexity) with
+    `block:private-ai:<pattern>` even if allowlisted, and filters the allowlist to local model
+    hosts (`localhost`, `127.0.0.1`, `::1` over the proxy) plus named servers. Cloud AI hosts
+    and wildcard-covering patterns are refused as servers; explicit non-private personal allows
+    in private mode are a fail-closed error. Project files may enable private mode or set
+    `local = false`, never disable it, re-open local or add servers.
+  - Tests: policy unit tests for built-in packs, pack file overrides/refusals, private allow
+    filtering/cloud-AI block/local toggle/server validation, strict pack and project
+    tightening rules; `cargo test --offline --workspace` and `guard test --box` pass.
+  - Still open in step 8: window and tray, phone/desktop approvals, macOS, `guard agent`.

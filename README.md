@@ -68,7 +68,7 @@ Full options and tightening rules are in [Rules: guard.toml](#rules-guardtoml).
 
 | Promise | Result |
 |---|---|
-| One line installs it | `scripts/v1-check.sh`: `curl \| sh` from a release server with SHA-256 check, installs and reports `guard 1.0.0` (public URL awaits publishing) |
+| One line installs it | `scripts/v1-check.sh`: `curl \| sh` from a local release server with SHA-256 check; live one-liner from `raw.githubusercontent.com/riagentic/guard` installed `guard 1.0.0` from the GitHub release |
 | `guard run -- claude` works with no setup | box + gate + clean environment; Claude Code 2.1.348 and OpenCode 2.5.1 start inside the box; full chat needs the agent's login/network |
 | Score on the first page, every miss explained | 36/36 attacks blocked, 32/32 normal tasks allowed; every miss prints expected result and reason |
 | Slowdown under 5% for normal work | `scripts/bench.sh`: 13 MB / 128-file project, ~3.0 s normal task: direct ~3.0 s, guard ~3.1 s, **~2-3% slower** (7 alternating runs; v1-check fails at 5%) |
@@ -213,15 +213,17 @@ guard --help | --version
   gzip/tar/zip package responses do not taint so installs keep working. Saved approval rules live
   in the data folder (`approvals/` and `mcp_pins.json`); delete them there to forget rules/pins.
 - MCP pinning happens through `guard test --mcp`; live agent MCP stdio traffic is not proxied.
-- The box has no direct internet and no host services: localhost dev servers, databases on the
-  host, Docker socket, git over SSH (use HTTPS through the proxy) do not work inside the box.
+- The box has no direct internet and no host services: direct TCP to localhost dev servers,
+  databases on the host, Docker socket and git over SSH (use HTTPS through the proxy) do not
+  work inside the box. HTTP(S) clients that honor the proxy can reach an explicitly allowed
+  literal loopback address, which is how private mode reaches a local model server on the host.
 - `git init` inside the box is refused because missing `.git` paths are masked (existing repos
   work; `git commit` is tested).
 - The agent's own sandbox must be off inside guard. Nested `bwrap` fails by design
   (`setting up uid map: Permission denied` because Landlock blocks `/proc/self/uid_map`). For
   Claude Code set `"sandbox": {"enabled": false}` in settings; OpenCode has no separate sandbox.
-- Linux only in v1; macOS, Windows/WSL, window/tray, phone approvals, rule packs, private mode
-  and `guard agent` are step 8.
+- Linux only in v1; macOS, Windows/WSL, window/tray, phone approvals and `guard agent` are
+  still step 8.
 
 ## Rules: `guard.toml`
 
@@ -254,6 +256,50 @@ starts (`guard secret add <name>`).
 
 Snapshot limits live in the personal file; a project file may only make them smaller (tighter).
 Older snapshots are pruned by age and size, always keeping the newest snapshot for immediate undo.
+
+### Rule packs
+
+Select built-in packs with one line in `guard.toml` (list with `guard packs`, inspect with
+`guard packs show <name>`):
+
+```toml
+packs = ["rust", "web"]
+```
+
+| Pack | Adds |
+|---|---|
+| `web` | CDN, font and ESM hosts (`cdn.jsdelivr.net`, `unpkg.com`, `esm.sh`, Google Fonts, ...) |
+| `rust` | `docs.rs`, `static.rust-lang.org`, `sh.rustup.rs`, `play.rust-lang.org` |
+| `python` | `test.pypi.org`, `bootstrap.pypa.io`, `objects.githubusercontent.com` |
+| `data` | Hugging Face, conda and Kaggle hosts |
+| `strict` | **Private mode** (below) plus protected `.github/**`, `Dockerfile`, `docker-compose.yml`, `.env` |
+
+Community packs are plain rule files: `~/.config/guard/packs/<name>.toml` for personal use
+(overrides a built-in of that name) or `.guard/packs/<name>.toml` in a project. Pack files may
+contain `[network]`, `[files]` and `[private]`, not `[secrets]`, `[snapshots]` or other `packs`.
+A pack selected in a project file may only tighten, like the project `guard.toml` itself.
+
+### Private mode
+
+For banks, hospitals and public offices that may not use cloud AI:
+
+```toml
+[private]
+enabled = true
+servers = ["llm.company.example"]   # named company servers allowed besides localhost
+local = true                        # allow localhost / 127.0.0.1 / ::1 (default true)
+```
+
+- Blocks all known cloud AI hosts (`anthropic.com`, `openai.com`, `chatgpt.com`, `openrouter.ai`,
+  `deepseek.com`, Gemini, Mistral, Groq, xAI, Together, Cohere, Perplexity, ...) even if another
+  rule tries to allow them (`block:private-ai:<pattern>`).
+- Restricts the network allowlist to local model servers (`localhost`, `127.0.0.1`, `::1` over
+  the HTTP proxy: Ollama, llama.cpp, LM Studio, qwen-fitq) plus `servers`. Package registries and
+  other default hosts are off unless named in `servers`; a named server cannot be a cloud AI host
+  or a wildcard covering one.
+- A personal file that enables private mode and also explicitly allows a host outside that set
+  is refused (fail closed). A project file may enable private mode or turn `local` off, never
+  disable private mode, re-open local access or add servers.
 
 Starter allowlist covers the agent AI servers, crates.io, npm, PyPI, GitHub and common model
 providers. Everything else is blocked until listed, e.g.:

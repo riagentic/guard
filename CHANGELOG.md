@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Rule packs: `packs = [...]` in `guard.toml` selects built-in `web`, `rust`, `python`, `data`
+  and `strict` packs, or community pack files in `~/.config/guard/packs/` (personal) and
+  `.guard/packs/` (project, tightening only). `guard packs [show <name>]` lists and shows them.
+- Private mode for banks/offices that may not use cloud AI: `[private] enabled = true` blocks
+  known cloud AI hosts and restricts the allowlist to local model servers
+  (`localhost`/`127.0.0.1`/`::1`) and `servers = [...]` company hosts; project files may only
+  tighten it. `strict` pack enables private mode and protects CI files.
+
 ## 1.0.0 — 2026-12-16
 
 First release.

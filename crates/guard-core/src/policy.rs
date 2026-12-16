@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub const DEFAULT_ALLOW: &[&str] = &[
@@ -56,6 +56,87 @@ pub const DEFAULT_PROTECTED: &[&str] = &[
     ".cargo/config.toml",
 ];
 
+/// Cloud AI providers. Private mode blocks these even if a rule tries to allow
+/// them, so a company that may not use cloud AI cannot reach them by accident.
+pub const CLOUD_AI: &[&str] = &[
+    "anthropic.com",
+    "*.anthropic.com",
+    "claude.ai",
+    "openai.com",
+    "*.openai.com",
+    "chatgpt.com",
+    "openrouter.ai",
+    "deepseek.com",
+    "*.deepseek.com",
+    "generativelanguage.googleapis.com",
+    "gemini.google.com",
+    "aistudio.google.com",
+    "api.mistral.ai",
+    "api.groq.com",
+    "api.x.ai",
+    "api.together.xyz",
+    "api.cohere.com",
+    "api.perplexity.ai",
+];
+
+/// Local model servers reachable through the gate in private mode
+/// (Ollama, llama.cpp, LM Studio, qwen-fitq): the loopback names.
+pub const LOCAL_MODEL_HOSTS: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// A built-in rule pack: a named, shareable set of rules selected with
+/// `packs = ["name"]` in guard.toml.
+#[derive(Clone, Copy, Debug)]
+pub struct Pack {
+    pub name: &'static str,
+    pub about: &'static str,
+    pub toml: &'static str,
+}
+
+pub const PACKS: &[Pack] = &[
+    Pack {
+        name: "web",
+        about: "Web front-end work: common CDNs, fonts and package hosts",
+        toml: r#"[network]
+allow = ["cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "esm.sh", "fonts.googleapis.com", "fonts.gstatic.com"]
+"#,
+    },
+    Pack {
+        name: "rust",
+        about: "Rust toolchain docs, releases and playground",
+        toml: r#"[network]
+allow = ["docs.rs", "static.rust-lang.org", "sh.rustup.rs", "play.rust-lang.org"]
+"#,
+    },
+    Pack {
+        name: "python",
+        about: "Python packaging, test index and release downloads",
+        toml: r#"[network]
+allow = ["test.pypi.org", "bootstrap.pypa.io", "objects.githubusercontent.com"]
+"#,
+    },
+    Pack {
+        name: "data",
+        about: "Data and model hubs: Hugging Face, conda and Kaggle",
+        toml: r#"[network]
+allow = ["huggingface.co", "*.huggingface.co", "conda.anaconda.org", "repo.anaconda.com", "kaggle.com"]
+"#,
+    },
+    Pack {
+        name: "strict",
+        about: "Banks and offices: private mode (no cloud AI, local model/company servers only) and protected CI files",
+        toml: r#"[private]
+enabled = true
+
+[files]
+protected = [".github/**", "Dockerfile", "docker-compose.yml", ".env"]
+"#,
+    },
+];
+
+pub fn builtin_pack(name: &str) -> Option<&'static Pack> {
+    PACKS.iter().find(|p| p.name == name)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Allow,
@@ -99,6 +180,9 @@ pub struct Policy {
     protected: Vec<String>,
     snapshot_limits: SnapshotLimits,
     secrets: BTreeMap<String, SecretRule>,
+    private_mode: bool,
+    private_servers: Vec<String>,
+    private_local: bool,
 }
 
 impl Default for Policy {
@@ -111,6 +195,9 @@ impl Default for Policy {
             protected: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
             snapshot_limits: SnapshotLimits::default(),
             secrets: BTreeMap::new(),
+            private_mode: false,
+            private_servers: Vec::new(),
+            private_local: true,
         }
     }
 }
@@ -127,6 +214,9 @@ impl Policy {
             protected: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
             snapshot_limits: SnapshotLimits::default(),
             secrets: BTreeMap::new(),
+            private_mode: false,
+            private_servers: Vec::new(),
+            private_local: true,
         }
     }
 
@@ -158,6 +248,18 @@ impl Policy {
         &self.secrets
     }
 
+    pub fn private_mode(&self) -> bool {
+        self.private_mode
+    }
+
+    pub fn private_servers(&self) -> &[String] {
+        &self.private_servers
+    }
+
+    pub fn private_local(&self) -> bool {
+        self.private_local
+    }
+
     /// Load defaults, then personal (may widen), then project (may only
     /// tighten). Missing files are fine; a file that cannot be read or parsed
     /// is an error (fail closed).
@@ -167,13 +269,23 @@ impl Policy {
             && path.exists()
         {
             let cfg = read_config(path)?;
-            p.apply_personal(cfg, path)?;
+            // Personal packs: ~/.config/guard/packs/<name>.toml next to home/guard.toml
+            let packs_dir = path
+                .parent()
+                .map(|d| d.join(".config/guard/packs"))
+                .unwrap_or_default();
+            p.apply_personal(cfg, path, &packs_dir)?;
         }
         if let Some(path) = project
             && path.exists()
         {
             let cfg = read_config(path)?;
-            p.apply_project(cfg, path)?;
+            // Project packs: <project>/.guard/packs/<name>.toml
+            let packs_dir = path
+                .parent()
+                .map(|d| d.join(".guard/packs"))
+                .unwrap_or_default();
+            p.apply_project(cfg, path, &packs_dir)?;
         }
         Ok(p)
     }
@@ -184,13 +296,63 @@ impl Policy {
         Self::load(Some(&personal), Some(&project_cfg))
     }
 
-    fn apply_personal(&mut self, cfg: ConfigFile, path: &Path) -> Result<(), PolicyError> {
+    fn apply_personal(
+        &mut self,
+        mut cfg: ConfigFile,
+        path: &Path,
+        packs_dir: &Path,
+    ) -> Result<(), PolicyError> {
+        let mut explicit_allows = Vec::new();
+        for name in cfg.packs.take().unwrap_or_default() {
+            let (pcfg, ppath) = resolve_pack(&name, packs_dir, path)?;
+            self.apply_personal_doc(pcfg, &ppath, &mut explicit_allows, true)?;
+        }
+        self.apply_personal_doc(cfg, path, &mut explicit_allows, false)?;
+        if self.private_mode {
+            for p in &explicit_allows {
+                if !self.private_covers(p) {
+                    return Err(err(
+                        path,
+                        &format!(
+                            "private mode allows only local model servers and private.servers; \"{p}\" is not allowed (move it to [private] servers or remove it)"
+                        ),
+                    ));
+                }
+            }
+            self.filter_allow_private();
+        }
+        Ok(())
+    }
+
+    fn apply_personal_doc(
+        &mut self,
+        cfg: ConfigFile,
+        path: &Path,
+        explicit_allows: &mut Vec<String>,
+        is_pack: bool,
+    ) -> Result<(), PolicyError> {
+        if is_pack && cfg.packs.is_some() {
+            return Err(err(path, "a pack file cannot include packs"));
+        }
+        if is_pack && cfg.secrets.is_some() {
+            return Err(err(
+                path,
+                "secret rules belong in guard.toml, not in a rule pack",
+            ));
+        }
+        if is_pack && cfg.snapshots.is_some() {
+            return Err(err(
+                path,
+                "snapshot limits belong in guard.toml, not in a rule pack",
+            ));
+        }
         if let Some(net) = cfg.network {
             for h in net.allow.unwrap_or_default() {
                 let pat = normalize_pattern(&h).map_err(|e| err(path, &e))?;
                 if pat == "*" {
                     return Err(err(path, "wildcard allow \"*\" is refused; list hosts"));
                 }
+                explicit_allows.push(pat.clone());
                 if !self.allow.contains(&pat) {
                     self.allow.push(pat);
                 }
@@ -266,10 +428,93 @@ impl Policy {
                 self.secrets.insert(name, SecretRule { for_hosts: hosts });
             }
         }
+        if let Some(pr) = cfg.private {
+            if let Some(en) = pr.enabled {
+                if en {
+                    self.private_mode = true;
+                } else if self.private_mode {
+                    return Err(err(path, "private mode cannot be disabled here"));
+                }
+            }
+            if let Some(servers) = pr.servers {
+                if !self.private_mode {
+                    return Err(err(
+                        path,
+                        "private.servers requires [private] enabled = true",
+                    ));
+                }
+                for s in servers {
+                    let pat = normalize_pattern(&s).map_err(|e| err(path, &e))?;
+                    if pat == "*" {
+                        return Err(err(
+                            path,
+                            "private.servers wildcard \"*\" is refused; list servers",
+                        ));
+                    }
+                    if let Some(ai) = private_cloud_ai_match(&pat) {
+                        return Err(err(
+                            path,
+                            &format!(
+                                "private mode blocks cloud AI host \"{ai}\"; \"{s}\" cannot be a private server"
+                            ),
+                        ));
+                    }
+                    if !self.private_servers.contains(&pat) {
+                        self.private_servers.push(pat.clone());
+                    }
+                    if !self.allow.contains(&pat) {
+                        self.allow.push(pat);
+                    }
+                }
+            }
+            if let Some(local) = pr.local {
+                if !self.private_mode {
+                    return Err(err(path, "private.local requires [private] enabled = true"));
+                }
+                self.private_local = local;
+            }
+        }
         Ok(())
     }
 
-    fn apply_project(&mut self, cfg: ConfigFile, path: &Path) -> Result<(), PolicyError> {
+    fn apply_project(
+        &mut self,
+        mut cfg: ConfigFile,
+        path: &Path,
+        packs_dir: &Path,
+    ) -> Result<(), PolicyError> {
+        for name in cfg.packs.take().unwrap_or_default() {
+            let (pcfg, ppath) = resolve_pack(&name, packs_dir, path)?;
+            self.apply_project_doc(pcfg, &ppath, true)?;
+        }
+        self.apply_project_doc(cfg, path, false)?;
+        if self.private_mode {
+            self.filter_allow_private();
+        }
+        Ok(())
+    }
+
+    fn apply_project_doc(
+        &mut self,
+        cfg: ConfigFile,
+        path: &Path,
+        is_pack: bool,
+    ) -> Result<(), PolicyError> {
+        if is_pack && cfg.packs.is_some() {
+            return Err(err(path, "a pack file cannot include packs"));
+        }
+        if is_pack && cfg.secrets.is_some() {
+            return Err(err(
+                path,
+                "secret rules belong in guard.toml, not in a rule pack",
+            ));
+        }
+        if is_pack && cfg.snapshots.is_some() {
+            return Err(err(
+                path,
+                "snapshot limits belong in guard.toml, not in a rule pack",
+            ));
+        }
         if let Some(net) = cfg.network {
             let existing_allow = self.allow.clone();
             for h in net.allow.unwrap_or_default() {
@@ -385,7 +630,73 @@ impl Policy {
                 );
             }
         }
+        if let Some(pr) = cfg.private {
+            if let Some(en) = pr.enabled {
+                if en {
+                    self.private_mode = true;
+                } else if self.private_mode {
+                    return Err(err(path, "project cannot disable private mode"));
+                }
+            }
+            if let Some(servers) = pr.servers
+                && !servers.is_empty()
+            {
+                return Err(err(
+                    path,
+                    "project cannot add private servers; list them in personal guard.toml",
+                ));
+            }
+            if let Some(local) = pr.local {
+                if !self.private_mode {
+                    return Err(err(path, "private.local requires [private] enabled = true"));
+                }
+                if local && !self.private_local {
+                    return Err(err(
+                        path,
+                        "project cannot loosen private mode local model access",
+                    ));
+                }
+                if !local {
+                    self.private_local = false;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Is this allow pattern still reachable in private mode?
+    fn private_covers(&self, pattern: &str) -> bool {
+        if self.private_local && LOCAL_MODEL_HOSTS.contains(&pattern) {
+            return true;
+        }
+        self.private_servers
+            .iter()
+            .any(|server| covers(server, pattern))
+    }
+
+    fn filter_allow_private(&mut self) {
+        let servers = self.private_servers.clone();
+        let local = self.private_local;
+        self.allow.retain(|p| {
+            (local && LOCAL_MODEL_HOSTS.contains(&p.as_str()))
+                || servers.iter().any(|s| covers(s, p))
+        });
+        if local {
+            for h in LOCAL_MODEL_HOSTS {
+                if !self.allow.iter().any(|p| p == h) {
+                    self.allow.push((*h).to_string());
+                }
+            }
+        }
+        for s in &servers {
+            if !self.allow.contains(s) {
+                self.allow.push(s.clone());
+            }
+        }
+    }
+
+    fn private_blocks_host(&self, host: &str) -> bool {
+        self.private_mode && private_cloud_ai_match(host).is_some()
     }
 
     pub fn decide(&self, action: &Action) -> Decision {
@@ -405,6 +716,16 @@ impl Policy {
                 };
             }
         };
+        if let Some(ai) = self
+            .private_mode
+            .then(|| private_cloud_ai_match(&host))
+            .flatten()
+        {
+            return Decision {
+                verdict: Verdict::Block,
+                rule: format!("block:private-ai:{ai}"),
+            };
+        }
         if let Some(p) = self.block.iter().find(|p| matches_pattern(p, &host)) {
             return Decision {
                 verdict: Verdict::Block,
@@ -472,6 +793,9 @@ impl Policy {
             Ok(h) => h,
             Err(_) => return false,
         };
+        if self.private_blocks_host(&host) {
+            return false;
+        }
         self.allow
             .iter()
             .any(|p| !p.contains('*') && matches_pattern(p, &host))
@@ -487,6 +811,9 @@ impl Policy {
             Ok(h) => h,
             Err(_) => return false,
         };
+        if self.private_blocks_host(&host) {
+            return false;
+        }
         self.allow
             .iter()
             .any(|p| !p.contains('*') && matches_pattern(p, &host))
@@ -529,6 +856,8 @@ fn err(path: &Path, msg: &str) -> PolicyError {
 #[derive(Debug, Default, Deserialize)]
 struct ConfigFile {
     #[serde(default)]
+    packs: Option<Vec<String>>,
+    #[serde(default)]
     network: Option<NetworkSection>,
     #[serde(default)]
     files: Option<FilesSection>,
@@ -536,6 +865,18 @@ struct ConfigFile {
     snapshots: Option<SnapshotsSection>,
     #[serde(default)]
     secrets: Option<BTreeMap<String, SecretSection>>,
+    #[serde(default)]
+    private: Option<PrivateSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PrivateSection {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    servers: Option<Vec<String>>,
+    #[serde(default)]
+    local: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -588,6 +929,53 @@ impl SizeValue {
             SizeValue::Number(n) => Ok(*n),
         }
     }
+}
+
+/// Resolve a pack by name: a file in the scope's packs folder overrides a
+/// built-in pack of the same name.
+fn resolve_pack(
+    name: &str,
+    packs_dir: &Path,
+    cfg_path: &Path,
+) -> Result<(ConfigFile, PathBuf), PolicyError> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid {
+        return Err(err(cfg_path, &format!("invalid rule pack name \"{name}\"")));
+    }
+    let file = packs_dir.join(format!("{name}.toml"));
+    if file.exists() {
+        let cfg = read_config(&file)?;
+        return Ok((cfg, file));
+    }
+    if let Some(p) = builtin_pack(name) {
+        let cfg: ConfigFile = toml::from_str(p.toml)
+            .map_err(|e| err(cfg_path, &format!("bad built-in pack \"{name}\": {e}")))?;
+        return Ok((cfg, cfg_path.to_path_buf()));
+    }
+    let names: Vec<&str> = PACKS.iter().map(|p| p.name).collect();
+    Err(err(
+        cfg_path,
+        &format!(
+            "unknown rule pack \"{name}\" (built-in: {}; or place {name}.toml in {})",
+            names.join(", "),
+            packs_dir.display()
+        ),
+    ))
+}
+
+/// First cloud AI pattern matching this host (or, when passed a pattern,
+/// covering any cloud AI host).
+fn private_cloud_ai_match(host_or_pattern: &str) -> Option<&'static str> {
+    CLOUD_AI.iter().copied().find(|ai| {
+        // exact host match for a concrete host, or a pattern that would
+        // allow a cloud AI host (e.g. "*.com" or "*.openai.com")
+        matches_pattern(ai, host_or_pattern)
+            || (host_or_pattern.contains('*') && matches_pattern(host_or_pattern, ai))
+    })
 }
 
 fn read_config(path: &Path) -> Result<ConfigFile, PolicyError> {
@@ -995,5 +1383,215 @@ mod tests {
         assert!(Policy::load(Some(&personal), None).is_err());
         std::fs::write(&personal, "[secrets.bad-name]\nfor = [\"a.example\"]\n").unwrap();
         assert!(Policy::load(Some(&personal), None).is_err());
+    }
+
+    #[test]
+    fn builtin_packs_add_rules_and_unknown_pack_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("guard.toml");
+        std::fs::write(&f, "packs = [\"rust\", \"web\", \"python\", \"data\"]\n").unwrap();
+        let p = Policy::load(Some(&f), None).unwrap();
+        for host in [
+            "docs.rs",
+            "cdn.jsdelivr.net",
+            "test.pypi.org",
+            "huggingface.co",
+            "cdn-lfs.huggingface.co",
+        ] {
+            assert_eq!(p.decide_network(host).verdict, Verdict::Allow, "{host}");
+        }
+        assert_eq!(p.decide_network("evil.example").verdict, Verdict::Block);
+
+        std::fs::write(&f, "packs = [\"nope\"]\n").unwrap();
+        let e = Policy::load(Some(&f), None).unwrap_err();
+        assert!(e.0.contains("unknown rule pack"), "{}", e.0);
+        std::fs::write(&f, "packs = [\"../escape\"]\n").unwrap();
+        let e = Policy::load(Some(&f), None).unwrap_err();
+        assert!(e.0.contains("invalid rule pack name"), "{}", e.0);
+        // A pack file may not carry snapshot limits or secrets.
+        let packs = dir.path().join(".config/guard/packs");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::write(packs.join("bad.toml"), "[snapshots]\nkeep_days = 2\n").unwrap();
+        std::fs::write(&f, "packs = [\"bad\"]\n").unwrap();
+        assert!(Policy::load(Some(&f), None).is_err());
+    }
+
+    #[test]
+    fn personal_pack_file_overrides_builtin_and_rejects_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("guard.toml");
+        let packs = dir.path().join(".config/guard/packs");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::write(
+            packs.join("web.toml"),
+            "[network]\nallow = [\"only.example\"]\n",
+        )
+        .unwrap();
+        std::fs::write(&f, "packs = [\"web\"]\n").unwrap();
+        let p = Policy::load(Some(&f), None).unwrap();
+        assert_eq!(p.decide_network("only.example").verdict, Verdict::Allow);
+        assert_eq!(p.decide_network("cdn.jsdelivr.net").verdict, Verdict::Block);
+
+        std::fs::write(
+            packs.join("web.toml"),
+            "[secrets.github]\nfor = [\"api.github.com\"]\n",
+        )
+        .unwrap();
+        let e = Policy::load(Some(&f), None).unwrap_err();
+        assert!(e.0.contains("not in a rule pack"), "{}", e.0);
+    }
+
+    #[test]
+    fn private_mode_allows_only_local_models_and_named_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("guard.toml");
+        std::fs::write(
+            &f,
+            "[private]\nenabled = true\nservers = [\"llm.company.example\"]\n",
+        )
+        .unwrap();
+        let p = Policy::load(Some(&f), None).unwrap();
+        assert!(p.private_mode());
+        assert!(p.private_local());
+        assert_eq!(p.private_servers(), ["llm.company.example"]);
+        for host in ["llm.company.example", "localhost", "127.0.0.1", "::1"] {
+            assert_eq!(p.decide_network(host).verdict, Verdict::Allow, "{host}");
+            assert!(p.explicitly_allowed(host), "{host}");
+        }
+        assert!(p.explicitly_allowed("localhost"));
+        // Default package and AI hosts are no longer allowed.
+        assert_eq!(
+            p.decide_network("registry.npmjs.org").verdict,
+            Verdict::Block
+        );
+        for host in [
+            "api.anthropic.com",
+            "claude.ai",
+            "api.openai.com",
+            "chatgpt.com",
+            "openrouter.ai",
+            "api.deepseek.com",
+            "generativelanguage.googleapis.com",
+        ] {
+            let d = p.decide_network(host);
+            assert_eq!(d.verdict, Verdict::Block, "{host}");
+            assert!(d.rule.starts_with("block:private-ai:"), "{}", d.rule);
+            assert!(!p.explicitly_allowed(host), "{host}");
+        }
+
+        // Company-only: local loopback off.
+        std::fs::write(
+            &f,
+            "[private]\nenabled = true\nlocal = false\nservers = [\"llm.company.example\"]\n",
+        )
+        .unwrap();
+        let p = Policy::load(Some(&f), None).unwrap();
+        assert_eq!(
+            p.decide_network("llm.company.example").verdict,
+            Verdict::Allow
+        );
+        assert_eq!(p.decide_network("localhost").verdict, Verdict::Block);
+        assert_eq!(p.decide_network("127.0.0.1").verdict, Verdict::Block);
+
+        // Cloud AI cannot be named as a private server; wildcard servers refused.
+        for bad in [
+            "api.openai.com",
+            "*.openai.com",
+            "*.com",
+            "*",
+            "api.anthropic.com",
+        ] {
+            std::fs::write(
+                &f,
+                format!("[private]\nenabled = true\nservers = [\"{bad}\"]\n"),
+            )
+            .unwrap();
+            assert!(Policy::load(Some(&f), None).is_err(), "{bad}");
+        }
+        // Private mode and an explicit non-private allow conflict (fail closed).
+        std::fs::write(
+            &f,
+            "[network]\nallow = [\"example.org\"]\n[private]\nenabled = true\n",
+        )
+        .unwrap();
+        let e = Policy::load(Some(&f), None).unwrap_err();
+        assert!(e.0.contains("private mode allows only"), "{}", e.0);
+        // servers requires enabled; local requires enabled.
+        std::fs::write(&f, "[private]\nservers = [\"llm.company.example\"]\n").unwrap();
+        assert!(Policy::load(Some(&f), None).is_err());
+        std::fs::write(&f, "[private]\nlocal = false\n").unwrap();
+        assert!(Policy::load(Some(&f), None).is_err());
+    }
+
+    #[test]
+    fn strict_pack_private_mode_and_project_only_tightens() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("home/guard.toml");
+        let project = dir.path().join("proj/guard.toml");
+        std::fs::create_dir_all(personal.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::fs::write(&personal, "packs = [\"strict\"]\n").unwrap();
+        let p = Policy::load(Some(&personal), None).unwrap();
+        assert!(p.private_mode());
+        assert_eq!(p.decide_network("api.openai.com").verdict, Verdict::Block);
+        assert_eq!(
+            p.decide_network("registry.npmjs.org").verdict,
+            Verdict::Block
+        );
+        assert_eq!(p.decide_network("localhost").verdict, Verdict::Allow);
+        assert_eq!(
+            p.decide_write(".github/workflows/ci.yml").verdict,
+            Verdict::Ask
+        );
+        assert_eq!(p.decide_write("Dockerfile").verdict, Verdict::Ask);
+        // Project cannot disable private mode or add servers or re-open local.
+        std::fs::write(&project, "[private]\nenabled = false\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_err());
+        std::fs::write(&project, "[private]\nservers = [\"llm.company.example\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_err());
+        // Project can tighten local off.
+        std::fs::write(&project, "[private]\nenabled = true\nlocal = false\n").unwrap();
+        let p = Policy::load(Some(&personal), Some(&project)).unwrap();
+        assert_eq!(p.decide_network("localhost").verdict, Verdict::Block);
+        // Project cannot turn local back on after personal set local = false.
+        std::fs::write(
+            &personal,
+            "[private]\nenabled = true\nlocal = false\nservers = [\"llm.company.example\"]\n",
+        )
+        .unwrap();
+        std::fs::write(&project, "[private]\nlocal = true\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_err());
+
+        // Project can enable private mode (tightening) even without personal private.
+        std::fs::write(&personal, "").unwrap();
+        std::fs::write(&project, "packs = [\"strict\"]\n").unwrap();
+        let p = Policy::load(Some(&personal), Some(&project)).unwrap();
+        assert!(p.private_mode());
+        assert_eq!(
+            p.decide_network("registry.npmjs.org").verdict,
+            Verdict::Block
+        );
+        assert_eq!(
+            p.decide_network("api.anthropic.com").verdict,
+            Verdict::Block
+        );
+        assert_eq!(p.decide_network("localhost").verdict, Verdict::Allow);
+    }
+
+    #[test]
+    fn project_pack_cannot_add_allows_it_does_not_already_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("home/guard.toml");
+        let project = dir.path().join("proj/guard.toml");
+        std::fs::create_dir_all(personal.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+        std::fs::write(&personal, "").unwrap();
+        std::fs::write(&project, "packs = [\"rust\"]\n").unwrap();
+        let e = Policy::load(Some(&personal), Some(&project)).unwrap_err();
+        assert!(e.0.contains("cannot loosen"), "{}", e.0);
+        // Once personally allowed (via the pack), the project pack is a no-op.
+        std::fs::write(&personal, "packs = [\"rust\"]\n").unwrap();
+        let p = Policy::load(Some(&personal), Some(&project)).unwrap();
+        assert_eq!(p.decide_network("docs.rs").verdict, Verdict::Allow);
     }
 }

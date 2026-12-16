@@ -17,6 +17,7 @@ usage:
   guard secret remove <name>     forget a stored secret
   guard test [--box]             run the box attacks and normal tasks
   guard test --mcp <server> [args…]  check an MCP server for hidden orders, broad asks or changes
+  guard packs [show <name>]      list built-in rule packs or show one pack's rules
   guard log [--json]             show the record and verify its chain
   guard --help | --version
 ";
@@ -125,6 +126,7 @@ fn cli(
         Some("secret") => cmd_secret(&args[1..]),
         Some("log") => cmd_log(cfg, dirs, &args[1..]),
         Some("test") => cmd_test(dirs, &args[1..]),
+        Some("packs") => cmd_packs(&args[1..]),
         Some("--help") | Some("-h") | Some("help") | None => Ok((USAGE.trim_end().into(), 0)),
         Some("--version") | Some("-V") => Ok((format!("guard {}", aio::app_version!()), 0)),
         Some(other) => Err((2, format!("guard: unknown command `{other}`\n{USAGE}"))),
@@ -396,6 +398,31 @@ fn cmd_log(
     let entries = src.read(|s| s.entries.clone());
     let (text, ok) = guard::log_report(&entries, json);
     Ok((text, if ok { 0 } else { 1 }))
+}
+
+fn cmd_packs(args: &[String]) -> Result<(String, u8), (u8, String)> {
+    use guard_core::policy::{PACKS, builtin_pack};
+    match args {
+        [] => {
+            let mut out = String::new();
+            for p in PACKS {
+                out.push_str(&format!("{:<8} {}\n", p.name, p.about));
+            }
+            out.push_str(
+                "\nselect with packs = [\"name\"] in guard.toml\npersonal pack files: ~/.config/guard/packs/<name>.toml\nproject pack files:  .guard/packs/<name>.toml\n",
+            );
+            Ok((out.trim_end().into(), 0))
+        }
+        [show, name] if show == "show" => {
+            let p = builtin_pack(name)
+                .ok_or_else(|| (1, format!("guard packs show: no built-in pack `{name}`")))?;
+            Ok((
+                format!("{} — {}\n\n{}", p.name, p.about, p.toml.trim_end()),
+                0,
+            ))
+        }
+        _ => Err((2, "usage: guard packs | guard packs show <name>".into())),
+    }
 }
 
 fn cmd_test(dirs: &aio::paths::AppDirs, args: &[String]) -> Result<(String, u8), (u8, String)> {
