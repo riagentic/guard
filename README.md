@@ -133,9 +133,10 @@ scripts/bench.sh target/release/guard     # slowdown only
 - **Questions and approvals.** `ask` network rules, tainted-session sends and risky commands
   open a question showing the real action, a risk label, where it happens and how much it does
   (not the agent's description). Answers are **once**, **always for this project** or **never**;
-  guard asks in the terminal (`/dev/tty`) when there is one, otherwise in a desktop dialog
-  (`zenity`), or on a phone when `[approvals] phone` is configured; no terminal, no desktop, EOF
-  or ten minutes without an answer means **never** (fail closed). After three
+  guard asks in the terminal (`/dev/tty`) when there is one, otherwise in a running `guard window`
+  when one is open, otherwise in a desktop dialog (`zenity`), or on a phone when `[approvals] phone`
+  is configured (phone replaces the terminal/window/desktop flow); no terminal, window, desktop,
+  phone, EOF or ten minutes without an answer means **never** (fail closed). After three
   similar yes answers guard offers a rule and only saves it if the user confirms. Rules are exact
   actions (method + host + path hash for HTTP, host:port for CONNECT, full argv for commands) and
   live per project under guard's data folder (`approvals/<project-key>.json`, `0700`/`0600`), not
@@ -181,6 +182,7 @@ scripts/bench.sh target/release/guard     # slowdown only
 
 ```sh
 guard run -- <agent> [args…]       # any command inside guard's box
+guard window                       # desktop window and tray: record, snapshots, network, questions
 guard agent [--url URL] [--model NAME] [--max-steps N] <task…>
                                    # small built-in agent for a local OpenAI-compatible model
 guard undo                         # restore the project before the last changing run
@@ -226,6 +228,32 @@ guard agent --url http://127.0.0.1:8080/v1 --model qwen --max-steps 16 "fix the 
 - The session is recorded (`start`, `connect`, `decide`, `finish`); `guard undo` restores any
   files the agent changed.
 
+## Desktop window and tray
+
+`guard window` opens the aio-rs desktop window and a tray icon for the project folder where it was
+started (Linux desktop; aio-rs downloads its shared Electron runtime once per machine on first
+use). Everything still works from the terminal; the window is optional.
+
+- **Waiting questions:** when there is no terminal and no phone configured, `guard run` and
+  `guard agent` ask in the open window over a private Unix socket in guard's data folder
+  (`window-approve.sock`, `0600`). The window shows the real action, risk, location, amount and
+  once / always for this project / never buttons, hides Always on tainted questions and shows the
+  three-yes rule confirmation. A stale or closed window falls back to the desktop dialog; an error
+  or timeout fails closed to never. The socket is removed when the window exits.
+- **Live timeline and network map:** the window polls `timeline.json` (written by CLI runs after
+  every `start`, `connect`, `decide`, `finish`, `undo` and `restore`) and shows the hash chain
+  status, every recorded decision, and a per-host map of allowed/asked/blocked connections.
+- **Snapshots and undo:** the snapshot timeline for this project lists steps as applied or undone,
+  with **Undo last change** and a **Restore before** button per step. These run the same guard CLI
+  (and record the action in the chain) against the main data folder.
+- **Score:** **Run score** runs `guard test --box` in the background and shows the full score and
+  every case result in the window.
+- **Tray:** closing the window hides it to the tray; the tray menu has Show, Hide, Quit, Undo last
+  change and Run score.
+- **Runs beside the CLI:** the window uses its own aio-rs data root (`<data>/window`), so
+  `guard run`/`guard agent` can run at the same time. Snapshot and score actions refuse to start
+  while another guard session holds the record lock, and no two windows open at once.
+
 ## What guard does not do yet
 
 - Snapshots are taken once per changing run from outside (before/after diff), not per tool call
@@ -238,12 +266,14 @@ guard agent --url http://127.0.0.1:8080/v1 --model qwen --max-steps 16 "fix the 
   connection, request body up to 16 MiB); streaming responses pass through.
 - Secrets at rest use guard's encrypted file, not the desktop OS keyring (the key file is
   `~/.config/guard/secrets.key`, `0600`); boxed agents cannot read either file.
-- Questions ask in the terminal (`/dev/tty`), with no terminal in a desktop `zenity` dialog
-  (needs `DISPLAY`/WAYLAND and zenity installed), or on the phone page when `[approvals] phone`
-  is set in personal `~/guard.toml`. No terminal, no desktop dialog and no phone answer means the
-  answer is **never**. The phone page uses a per-run self-signed HTTPS certificate (browser
-  warning) and an 8-character login code; keep the phone and computer on a trusted network (or
-  use localhost). Approvals from the aio-rs window/tray are still step 8.
+- Questions ask in the terminal (`/dev/tty`), with no terminal in a running `guard window`, else
+  in a desktop `zenity` dialog (needs `DISPLAY`/WAYLAND and zenity installed), or on the phone
+  page when `[approvals] phone` is set in personal `~/guard.toml`. No terminal, window, desktop
+  dialog and no phone answer means the answer is **never**. The phone page uses a per-run
+  self-signed HTTPS certificate (browser warning) and an 8-character login code; keep the phone
+  and computer on a trusted network (or use localhost). The window needs a graphical desktop
+  session (aio-rs uses its shared Electron runtime, fetched once on first use); on a headless
+  machine use the terminal, `zenity` via Xvfb/display, or phone approvals instead.
 - Run-later/protected project files remain hard read-only inside the box: changes are blocked
   rather than approvable. Approval covers network asks, tainted sends and risky commands; the
   command gate reads argv through seccomp user notification while the box walls (mounts,
@@ -261,7 +291,7 @@ guard agent --url http://127.0.0.1:8080/v1 --model qwen --max-steps 16 "fix the 
 - The agent's own sandbox must be off inside guard. Nested `bwrap` fails by design
   (`setting up uid map: Permission denied` because Landlock blocks `/proc/self/uid_map`). For
   Claude Code set `"sandbox": {"enabled": false}` in settings; OpenCode has no separate sandbox.
-- Linux only in v1; macOS, Windows/WSL and window/tray are still step 8.
+- Linux only in v1; macOS and Windows/WSL are still step 8.
 - `guard agent` is deliberately small (a tool loop, not a second Claude Code); it needs a
   local OpenAI-compatible model server and `curl` inside the box.
 
@@ -429,7 +459,8 @@ scripts/bench.sh target/release/guard
 Layout: `crates/guard-core` is plain Rust (the small trusted part): `policy`, `boxargs`,
 `secret_paths`, `canary`, `secret_scan`, `secrets`, `approval`, `phone`, `command`, `taint`, `mcp`,
 `proxy`, `relay`, `diff`, `snapshot`, `record`, `run`, `attacks`;
-`src/` is the aio-rs cell `session` and log formatting; `app/` is the launcher binary `guard`.
+`src/` is the aio-rs cell `session` and log formatting; `app/` is the launcher binary `guard`
+(`window.rs` holds the desktop window/tray, window approval socket and timeline export).
 `tests/attacks/` and `tests/normal/` hold the readable scripts and notes. `install.sh`,
 `.github/workflows/release.yml` and `site/` are the release/landing assets; `demo/` holds the
 one-minute video sources.

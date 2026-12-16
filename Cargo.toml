@@ -7,7 +7,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-aio = { package = "aio-rs", version = "0.7.2", features = ["outbound"] }
+aio = { package = "aio-rs", version = "0.7.2", features = ["outbound", "kit"] }
 aio-shell = { package = "aio-rs-shell", version = "0.7.2", default-features = false }
 
 [package]

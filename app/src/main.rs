@@ -1,4 +1,4 @@
-//! guard: `guard run -- <agent>`, `guard undo`, `guard history`, `guard restore`, `guard secret ...`, `guard log [--json]`, `guard test [--box]`.
+//! guard: `guard run -- <agent>`, `guard undo`, `guard history`, `guard restore`, `guard secret ...`, `guard log [--json]`, `guard test [--box]`, `guard window`.
 
 use aio::Door;
 use guard_core::attacks;
@@ -6,9 +6,12 @@ use guard_core::policy::Policy;
 use guard_core::run::{self, Recorder, RunOptions};
 use std::process::ExitCode;
 
+mod window;
+
 const USAGE: &str = "\
 usage:
   guard run -- <agent> [args…]   run an agent inside the box
+  guard window                   open the desktop window and tray (record, snapshots, network, questions)
   guard agent [--url URL] [--model NAME] [--max-steps N] <task…>
                                  run the small built-in agent for a local model
   guard undo                     restore the project before the last change
@@ -26,6 +29,20 @@ usage:
 
 struct AioRecorder {
     src: aio::Source<guard::Session>,
+    timeline: std::path::PathBuf,
+}
+
+impl AioRecorder {
+    fn new(src: aio::Source<guard::Session>, dirs: &aio::paths::AppDirs) -> Self {
+        Self {
+            src,
+            timeline: dirs.data.join(window::TIMELINE_NAME),
+        }
+    }
+
+    fn export(&self) {
+        window::export_from(&self.src, &self.timeline);
+    }
 }
 
 impl Recorder for AioRecorder {
@@ -33,14 +50,18 @@ impl Recorder for AioRecorder {
         self.src
             .call("start", aio::serde_json::json!([agent, project]))
             .map(|_| ())
-            .map_err(|e| e.why)
+            .map_err(|e| e.why)?;
+        self.export();
+        Ok(())
     }
 
     fn connect(&mut self, host: &str, verdict: &str, rule: &str) -> Result<(), String> {
         self.src
             .call("connect", aio::serde_json::json!([host, verdict, rule]))
             .map(|_| ())
-            .map_err(|e| e.why)
+            .map_err(|e| e.why)?;
+        self.export();
+        Ok(())
     }
 
     fn decide(
@@ -56,7 +77,9 @@ impl Recorder for AioRecorder {
                 aio::serde_json::json!([action, verdict, rule, detail]),
             )
             .map(|_| ())
-            .map_err(|e| e.why)
+            .map_err(|e| e.why)?;
+        self.export();
+        Ok(())
     }
 
     fn finish(
@@ -71,7 +94,9 @@ impl Recorder for AioRecorder {
                 aio::serde_json::json!([code, changed_files, snapshot]),
             )
             .map(|_| ())
-            .map_err(|e| e.why)
+            .map_err(|e| e.why)?;
+        self.export();
+        Ok(())
     }
 }
 
@@ -86,6 +111,15 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("__agent") {
         let code = guard_core::agent::run_cli(&args[1..]);
         return ExitCode::from(code.clamp(0, 255) as u8);
+    }
+
+    // The window runs under its own aio-rs data root so CLI sessions on the
+    // main record and the window can run at the same time. Re-exec with
+    // isolated data and the main data root handed over in the environment.
+    if args.first().map(String::as_str) == Some("window")
+        && std::env::var_os("GUARD_WINDOW_CHILD").is_none()
+    {
+        return enter_window(&args);
     }
 
     let go = || -> std::io::Result<Result<(String, u8), (u8, String)>> {
@@ -119,6 +153,51 @@ fn main() -> ExitCode {
 
 use aio_shell::Start;
 
+fn enter_window(args: &[String]) -> ExitCode {
+    if args.len() != 1 {
+        eprintln!("guard window: no extra arguments\nusage: guard window");
+        return ExitCode::from(2);
+    }
+    let cfg = aio::config!();
+    let ask = match aio::paths::Ask::parse(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("guard window: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let plan = match aio::paths::plan_app(&cfg, &ask) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("guard window: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let main_data = plan.data.clone();
+    let main_root = main_data
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| main_data.clone());
+    let window_root = main_data.join("window");
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("guard window: cannot find own binary: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(exe)
+        .args(args)
+        .env("AIORT_DATA", &window_root)
+        .env("GUARD_WINDOW_CHILD", "1")
+        .env("GUARD_MAIN_DATA", &main_data)
+        .env("GUARD_MAIN_ROOT", &main_root)
+        .exec();
+    eprintln!("guard window: cannot start window process: {err}");
+    ExitCode::FAILURE
+}
+
 fn cli(
     cfg: &aio::config::Config,
     dirs: &aio::paths::AppDirs,
@@ -127,6 +206,7 @@ fn cli(
     match args.first().map(String::as_str) {
         Some("run") => cmd_run(cfg, dirs, args),
         Some("agent") => cmd_agent(cfg, dirs, args),
+        Some("window") => cmd_window(cfg, dirs, args),
         Some("undo") => cmd_undo(cfg, dirs, &args[1..]),
         Some("history") => cmd_history(dirs, &args[1..]),
         Some("restore") => cmd_restore(cfg, dirs, &args[1..]),
@@ -142,6 +222,7 @@ fn cli(
 
 fn approver_for(
     policy: &Policy,
+    dirs: &aio::paths::AppDirs,
 ) -> Result<std::sync::Arc<dyn guard_core::approval::Approver>, (u8, String)> {
     if let Some(listen) = policy.phone_listen() {
         let phone = guard_core::phone::PhoneApprover::start(listen)
@@ -149,8 +230,37 @@ fn approver_for(
         eprintln!("{}", phone.banner());
         Ok(std::sync::Arc::new(phone))
     } else {
-        Ok(std::sync::Arc::new(guard_core::approval::AutoApprover))
+        Ok(std::sync::Arc::new(
+            guard_core::approval::AutoApprover::with_window_socket(
+                dirs.data.join(window::SOCKET_NAME),
+            ),
+        ))
     }
+}
+
+fn cmd_window(
+    cfg: &aio::config::Config,
+    dirs: &aio::paths::AppDirs,
+    args: &[String],
+) -> Result<(String, u8), (u8, String)> {
+    if args.len() != 1 {
+        return Err((
+            2,
+            "guard window: no extra arguments\nusage: guard window".into(),
+        ));
+    }
+    let main_data = std::env::var_os("GUARD_MAIN_DATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dirs.data.clone());
+    let main_root = std::env::var_os("GUARD_MAIN_ROOT")
+        .map(std::path::PathBuf::from)
+        .or_else(|| main_data.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| main_data.clone());
+    let project =
+        std::env::current_dir().map_err(|e| (1, format!("guard window: current folder: {e}")))?;
+    window::run(cfg, dirs, main_data, main_root, project)
+        .map_err(|e| (1, format!("guard window: {e}")))?;
+    Ok((String::new(), 0))
 }
 
 fn cmd_agent(
@@ -185,7 +295,7 @@ fn cmd_agent(
             format!("guard: cannot open the record (fail closed): {e}"),
         )
     })?;
-    let mut rec = AioRecorder { src };
+    let mut rec = AioRecorder::new(src, dirs);
     let exe =
         std::env::current_exe().map_err(|e| (1, format!("guard: cannot find own binary: {e}")))?;
     let agent = vec![
@@ -200,7 +310,7 @@ fn cmd_agent(
         "--".into(),
         parsed.task.clone(),
     ];
-    let approver = approver_for(&policy)?;
+    let approver = approver_for(&policy, dirs)?;
     let opts = RunOptions {
         home,
         project,
@@ -252,11 +362,11 @@ fn cmd_run(
             format!("guard: cannot open the record (fail closed): {e}"),
         )
     })?;
-    let mut rec = AioRecorder { src };
+    let mut rec = AioRecorder::new(src, dirs);
 
     let exe =
         std::env::current_exe().map_err(|e| (1, format!("guard: cannot find own binary: {e}")))?;
-    let approver = approver_for(&policy)?;
+    let approver = approver_for(&policy, dirs)?;
     let opts = RunOptions {
         home,
         project,
@@ -301,6 +411,7 @@ fn cmd_undo(
         aio::serde_json::json!([report.step_id, report.changes]),
     )
     .map_err(|e| (1, format!("guard: cannot record undo: {}", e.why)))?;
+    window::export_from(&src, &dirs.data.join(window::TIMELINE_NAME));
     Ok((report.summary(), 0))
 }
 
@@ -330,6 +441,7 @@ fn cmd_restore(
         aio::serde_json::json!([report.step_id, report.changes]),
     )
     .map_err(|e| (1, format!("guard: cannot record restore: {}", e.why)))?;
+    window::export_from(&src, &dirs.data.join(window::TIMELINE_NAME));
     Ok((report.summary(), 0))
 }
 
@@ -488,6 +600,7 @@ fn cmd_log(
     let src = aio::Source::<guard::Session>::for_app(cfg, dirs)
         .map_err(|e| (1, format!("guard: cannot open the record: {e}")))?;
     let entries = src.read(|s| s.entries.clone());
+    window::write_timeline(&dirs.data.join(window::TIMELINE_NAME), &entries);
     let (text, ok) = guard::log_report(&entries, json);
     Ok((text, if ok { 0 } else { 1 }))
 }

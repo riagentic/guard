@@ -14,3 +14,8 @@ guard-core = { path = "../crates/guard-core" }
 aio = { workspace = true }
 aio-shell = { workspace = true }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+aio = { package = "aio-rs", version = "0.7.2", features = ["kit", "outbound", "testing"] }
+tempfile = "3"

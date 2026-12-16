@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -315,11 +315,159 @@ impl Approver for DesktopApprover {
     }
 }
 
-/// Terminal when `/dev/tty` is present, else a desktop dialog. Still fail
-/// closed: no terminal, no desktop or no answer means **never**.
-pub struct AutoApprover;
+/// One request sent to a running guard window over its local approval
+/// socket. `confirm` asks the three-yes rule confirmation; otherwise the
+/// window shows the question with once / always / never.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRequest {
+    pub question: Question,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub repeats: u32,
+}
+
+/// The window's answer. `answer` belongs to a question request, `confirm`
+/// to a rule confirmation; a reply with the wrong field fails closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowReply {
+    #[serde(default)]
+    pub answer: Option<Answer>,
+    #[serde(default)]
+    pub confirm: Option<bool>,
+}
+
+impl WindowReply {
+    pub fn fail_closed(req: &WindowRequest) -> Self {
+        if req.confirm {
+            Self {
+                answer: None,
+                confirm: Some(false),
+            }
+        } else {
+            Self {
+                answer: Some(Answer::Never),
+                confirm: None,
+            }
+        }
+    }
+}
+
+/// Ask in a running guard window through its Unix socket. Timeout, missing
+/// window, bad reply or any error means **never** (fail closed).
+pub struct WindowApprover {
+    socket: PathBuf,
+    read_timeout: Duration,
+}
+
+impl WindowApprover {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            read_timeout: ASK_TIMEOUT + Duration::from_secs(30),
+        }
+    }
+
+    pub fn with_timeout(socket: impl Into<PathBuf>, read_timeout: Duration) -> Self {
+        Self {
+            socket: socket.into(),
+            read_timeout,
+        }
+    }
+
+    /// Whether a window's approver is listening on `socket`: it is a Unix
+    /// socket and a connection succeeds (a stale socket file does not count).
+    pub fn available(socket: &Path) -> bool {
+        let is_socket = fs::metadata(socket)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false);
+        if !is_socket {
+            return false;
+        }
+        match UnixStream::connect(socket) {
+            Ok(stream) => {
+                let _ = stream.shutdown(Shutdown::Both);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn exchange(&self, req: &WindowRequest) -> Option<WindowReply> {
+        let mut stream = UnixStream::connect(&self.socket).ok()?;
+        let _ = stream.set_read_timeout(Some(self.read_timeout));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let line = serde_json::to_string(req).ok()?;
+        if stream.write_all(line.as_bytes()).is_err()
+            || stream.write_all(b"\n").is_err()
+            || stream.flush().is_err()
+        {
+            return None;
+        }
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.contains(&b'\n') || buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        let line: Vec<u8> = buf.into_iter().take_while(|b| *b != b'\n').collect();
+        serde_json::from_slice::<WindowReply>(&line).ok()
+    }
+}
+
+impl Approver for WindowApprover {
+    fn answer(&self, q: &Question, repeats: u32) -> Answer {
+        let req = WindowRequest {
+            question: q.clone(),
+            confirm: false,
+            repeats,
+        };
+        match self.exchange(&req) {
+            Some(r) if r.confirm.is_none() => r.answer.unwrap_or(Answer::Never),
+            _ => Answer::Never,
+        }
+    }
+
+    fn confirm_rule(&self, q: &Question) -> bool {
+        let req = WindowRequest {
+            question: q.clone(),
+            confirm: true,
+            repeats: 0,
+        };
+        match self.exchange(&req) {
+            Some(r) if r.answer.is_none() => r.confirm.unwrap_or(false),
+            _ => false,
+        }
+    }
+}
+
+/// Terminal when `/dev/tty` is present, else a running guard window, else a
+/// desktop dialog. Still fail closed: no terminal, window, desktop or
+/// answer means **never**.
+#[derive(Default)]
+pub struct AutoApprover {
+    window_socket: Option<PathBuf>,
+}
 
 impl AutoApprover {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_window_socket(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            window_socket: Some(socket.into()),
+        }
+    }
+
     fn has_terminal() -> bool {
         OpenOptions::new()
             .read(true)
@@ -327,12 +475,20 @@ impl AutoApprover {
             .open("/dev/tty")
             .is_ok()
     }
+
+    fn window_socket(&self) -> Option<&Path> {
+        self.window_socket
+            .as_deref()
+            .filter(|p| WindowApprover::available(p))
+    }
 }
 
 impl Approver for AutoApprover {
     fn answer(&self, q: &Question, repeats: u32) -> Answer {
         if Self::has_terminal() {
             TerminalApprover.answer(q, repeats)
+        } else if let Some(socket) = self.window_socket() {
+            WindowApprover::new(socket).answer(q, repeats)
         } else {
             DesktopApprover::new().answer(q, repeats)
         }
@@ -341,6 +497,8 @@ impl Approver for AutoApprover {
     fn confirm_rule(&self, q: &Question) -> bool {
         if Self::has_terminal() {
             TerminalApprover.confirm_rule(q)
+        } else if let Some(socket) = self.window_socket() {
+            WindowApprover::new(socket).confirm_rule(q)
         } else {
             DesktopApprover::new().confirm_rule(q)
         }
@@ -952,6 +1110,116 @@ mod tests {
         assert!(args.iter().any(|a| a == "--print-column=2"));
         assert!(args.iter().any(|a| a == "--timeout=5"));
         assert!(args.iter().any(|a| a.contains("you said yes 4 times")));
+    }
+
+    #[test]
+    fn window_approver_round_trip_and_fail_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("window-approve.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut handled = 0;
+            while handled < 6 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut buf = [0u8; 512];
+                loop {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    line.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if line.contains('\n') {
+                        break;
+                    }
+                }
+                if line.trim().is_empty() {
+                    let _ = s.shutdown(Shutdown::Write);
+                    continue;
+                }
+                handled += 1;
+                let req: WindowRequest = serde_json::from_str(line.trim()).unwrap();
+                match (req.confirm, req.question.key.as_str()) {
+                    (true, "yes") => {
+                        let r = WindowReply {
+                            answer: None,
+                            confirm: Some(true),
+                        };
+                        s.write_all(serde_json::to_string(&r).unwrap().as_bytes())
+                            .unwrap();
+                    }
+                    (true, _) => {
+                        let r = WindowReply {
+                            answer: None,
+                            confirm: Some(false),
+                        };
+                        s.write_all(serde_json::to_string(&r).unwrap().as_bytes())
+                            .unwrap();
+                    }
+                    (false, "once") => {
+                        let r = WindowReply {
+                            answer: Some(Answer::Once),
+                            confirm: None,
+                        };
+                        s.write_all(serde_json::to_string(&r).unwrap().as_bytes())
+                            .unwrap();
+                    }
+                    (false, "always") => {
+                        let r = WindowReply {
+                            answer: Some(Answer::Always),
+                            confirm: None,
+                        };
+                        s.write_all(serde_json::to_string(&r).unwrap().as_bytes())
+                            .unwrap();
+                    }
+                    (false, "mismatch") => {
+                        let r = WindowReply {
+                            answer: None,
+                            confirm: Some(true),
+                        };
+                        s.write_all(serde_json::to_string(&r).unwrap().as_bytes())
+                            .unwrap();
+                    }
+                    (false, _) => s.write_all(b"not-json").unwrap(),
+                }
+                s.write_all(b"\n").unwrap();
+            }
+        });
+        assert!(WindowApprover::available(&sock));
+        let w = WindowApprover::with_timeout(&sock, Duration::from_secs(2));
+        assert_eq!(w.answer(&question("once", false), 1), Answer::Once);
+        assert_eq!(w.answer(&question("always", false), 4), Answer::Always);
+        assert_eq!(w.answer(&question("mismatch", false), 1), Answer::Never);
+        assert_eq!(w.answer(&question("garbage", false), 1), Answer::Never);
+        assert!(w.confirm_rule(&question("yes", false)));
+        assert!(!w.confirm_rule(&question("no", false)));
+        server.join().unwrap();
+        // Missing socket and wrong reply fail closed.
+        assert_eq!(
+            WindowApprover::new(d.path().join("missing.sock")).answer(&question("once", false), 1),
+            Answer::Never
+        );
+        assert!(
+            !WindowApprover::new(d.path().join("missing.sock"))
+                .confirm_rule(&question("yes", false))
+        );
+        // A listener that accepts but never answers times out to never.
+        let slow = d.path().join("slow.sock");
+        let slow_listener = UnixListener::bind(&slow).unwrap();
+        let slow_thread = std::thread::spawn(move || {
+            let (_s, _) = slow_listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let quick = WindowApprover::with_timeout(&slow, Duration::from_millis(80));
+        assert_eq!(quick.answer(&question("once", false), 1), Answer::Never);
+        assert!(!quick.confirm_rule(&question("yes", false)));
+        slow_thread.join().unwrap();
+        // A stale socket file (listener gone) is not treated as a live window.
+        let stale = d.path().join("stale.sock");
+        let stale_listener = UnixListener::bind(&stale).unwrap();
+        drop(stale_listener);
+        assert!(stale.exists());
+        assert!(!WindowApprover::available(&stale));
     }
 
     #[test]

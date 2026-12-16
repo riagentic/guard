@@ -761,6 +761,68 @@ pub fn restore(root: &Path, project: &Path, query: &str) -> Result<RestoreReport
     })
 }
 
+/// One snapshot step shown in the window timeline (public view of the index).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotStep {
+    pub id: String,
+    pub seq: u64,
+    pub at: i64,
+    pub agent: String,
+    pub changes: Vec<String>,
+    pub undone: bool,
+}
+
+/// One undo or restore action in the snapshot timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotOp {
+    pub at: i64,
+    pub kind: String,
+    pub step_id: String,
+    pub result: String,
+}
+
+/// Snapshots and actions for a project as data (for the window).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotHistory {
+    pub project: String,
+    pub steps: Vec<SnapshotStep>,
+    pub ops: Vec<SnapshotOp>,
+}
+
+/// Like [`history`], but structured; `None` when the project has no snapshots yet.
+pub fn history_data(root: &Path, project: &Path) -> Result<Option<SnapshotHistory>, String> {
+    let store = Store::open(root, project)?;
+    if !store.index_path().exists() {
+        return Ok(None);
+    }
+    let idx = store.load_index()?;
+    Ok(Some(SnapshotHistory {
+        project: idx.project,
+        steps: idx
+            .steps
+            .iter()
+            .map(|s| SnapshotStep {
+                id: s.id.clone(),
+                seq: s.seq,
+                at: s.at,
+                agent: s.agent.clone(),
+                changes: s.changes.clone(),
+                undone: s.undone,
+            })
+            .collect(),
+        ops: idx
+            .ops
+            .iter()
+            .map(|o| SnapshotOp {
+                at: o.at,
+                kind: o.kind.clone(),
+                step_id: o.step_id.clone(),
+                result: o.result.clone(),
+            })
+            .collect(),
+    }))
+}
+
 /// Timeline of snapshots and undo/restore actions for the current project.
 pub fn history(root: &Path, project: &Path) -> Result<String, String> {
     let store = Store::open(root, project)?;
@@ -1320,6 +1382,25 @@ mod tests {
             fs::read_to_string(project.join("README.md")).unwrap(),
             "version 1\n"
         );
+        drop(root);
+    }
+
+    #[test]
+    fn history_data_exposes_steps_and_actions() {
+        let (root, project, store_root) = setup();
+        assert_eq!(history_data(&store_root, &project).unwrap(), None);
+        let p = begin(&store_root, &project, SnapshotLimits::default()).unwrap();
+        fs::remove_dir_all(project.join("work")).unwrap();
+        let d = diff::diff(p.before(), &diff::snapshot(&project).unwrap());
+        let id = p.finish("sh", &d).unwrap().unwrap();
+        undo(&store_root, &project).unwrap();
+        let h = history_data(&store_root, &project).unwrap().unwrap();
+        assert_eq!(h.steps.len(), 1);
+        assert_eq!(h.steps[0].id, id);
+        assert!(h.steps[0].undone);
+        assert!(!h.steps[0].agent.is_empty());
+        assert_eq!(h.ops.len(), 1);
+        assert_eq!(h.ops[0].kind, "undo");
         drop(root);
     }
 

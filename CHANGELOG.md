@@ -22,6 +22,13 @@
   8-character login code printed in the terminal, HttpOnly SameSite=Strict session cookie,
   per-question form IDs, rate-limited logins, per-run self-signed certificate, and the same
   10-minute timeout/never default. Project rules and packs cannot set it.
+- Desktop window and tray: `guard window` opens an aio-rs window with the live hash-chained
+  timeline, per-host network map, snapshot timeline with Undo last change / Restore before
+  buttons, a Run score button (`guard test --box`) and waiting approval questions (once / always
+  for this project / never, tainted hides Always, three-yes rule confirmation). The tray has
+  Show/Hide/Quit plus Undo last change and Run score. The window runs under its own data root so
+  CLI sessions can run at the same time; questions fall back to the window when there is no
+  terminal and no phone, and any socket error, timeout or stale window fails closed to never.
 
 ## 1.0.0 — 2026-12-16
 

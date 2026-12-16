@@ -138,7 +138,7 @@ Pure functions are tested without a box; the box itself is tested with real atta
 ## Not in step 1
 
 Undo (step 3) · `guard test` beyond the box attacks (step 4) · secrets swap and TLS opening (step 5) · questions,
-taint and MCP pinning (step 6) · window, tray, phone (step 8; phone approvals done).
+taint and MCP pinning (step 6) · window, tray, phone (step 8; window/tray and phone approvals done).
 
 ## Decide before day 1
 
@@ -386,7 +386,7 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8; phone approvals d
     with mock model: write_file/run_command/read_file then final answer, private mode local
     model allowed, cloud AI `api.openai.com` blocked, risky `docker run x` denied via approval
     and recorded, `guard undo` removed the written file, no taint event from model host.
-  - Still open in step 8: window and tray, macOS.
+  - Still open in step 8: macOS.
 
 - **Phone approvals (done 2026-12-16)**:
   - `crates/guard-core/src/phone.rs`: `PhoneApprover` serves a small HTTPS page while a session
@@ -406,4 +406,32 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8; phone approvals d
     the real binary: phone page shown on a guarded inner `/usr/bin/docker run x` question,
     answered once over HTTPS, `guard log` records `ask:command` decision allow with rule
     `approval:command` and answer `once`.
-  - Still open in step 8: window and tray, macOS.
+  - Still open in step 8: macOS.
+
+- **Window and tray (done 2026-12-16)**:
+  - `app/src/window.rs`: `guard window` opens the aio-rs desktop window and tray under its own
+    data root (`<data>/window`) so CLI sessions on the main record can run at the same time.
+    The window polls `<data>/timeline.json` (written on every record change: `start`, `connect`,
+    `decide`, `finish`, `undo`, `restore`, `log`) and the snapshot store, showing the hash chain
+    status, live record timeline, per-host network map, snapshot timeline with Undo last change /
+    Restore before buttons and a Run score button (`guard test --box`); the tray has Show/Hide/
+    Quit plus Undo last change and Run score, and closing hides to the tray.
+  - Window approvals: `WindowApprover` (client, `WindowRequest`/`WindowReply` in
+    `crates/guard-core/src/approval.rs`) talks over `<data>/window-approve.sock` (`0600`) to
+    `ApprovalServer` in the window. `AutoApprover` uses the window when there is no terminal and
+    no phone; question/confirm UI supports once / always for this project / never, hides Always
+    on tainted questions and shows the rule confirmation. Wrong replies, stale sockets, a second
+    concurrent question, stop or timeout fail closed; the socket is removed when the window exits
+    and `WindowApprover::available` probes the socket so a stale file falls back to zenity.
+  - `crates/guard-core/src/snapshot.rs`: public `history_data()` exposes snapshot steps and
+    undo/restore actions as data; `AioRecorder` exports `timeline.json` atomically (`0600`).
+  - Tests: approval tests for window client round trip, wrong/missing reply, timeout and stale
+    socket; snapshot `history_data` test; app window tests for timeline JSON read/write/errors,
+    network map grouping, helper/id validation and approval server/client round trip with
+    concurrent-question rejection and stop fail-closed; workspace **83 passed**; clippy
+    `-D warnings` + fmt clean. Real Electron window under Xvfb: live timeline and snapshots after
+    `guard run`, Undo last change and Restore before clicked and project restored, Run score
+    showed `36/36 + 33/33`, and a no-terminal `docker run x` question appeared in the window and
+    Allow once ran it and recorded `ask:command` allow via `approval:command`.
+  - `guard test --box` **36/36 + 33/33**.
+  - Still open in step 8: macOS.
