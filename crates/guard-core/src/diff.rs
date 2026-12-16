@@ -1,23 +1,27 @@
 //! Project before and after: what changed. Pure over two snapshots.
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileKind {
     File,
     Dir,
     Symlink(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub kind: FileKind,
     pub hash: String,
+    pub mode: u32,
 }
 
 pub type Snapshot = BTreeMap<String, FileEntry>;
@@ -70,6 +74,7 @@ fn walk(root: &Path, rel: &Path, map: &mut Snapshot) -> std::io::Result<()> {
         let rel_str = child_rel.to_string_lossy().replace('\\', "/");
         let meta = fs::symlink_metadata(e.path())?;
         let ft = meta.file_type();
+        let mode = meta.permissions().mode() & 0o777;
         if ft.is_symlink() {
             let target = fs::read_link(e.path())?.to_string_lossy().into_owned();
             let hash = hex(&Sha256::digest(target.as_bytes()));
@@ -78,6 +83,7 @@ fn walk(root: &Path, rel: &Path, map: &mut Snapshot) -> std::io::Result<()> {
                 FileEntry {
                     kind: FileKind::Symlink(target),
                     hash,
+                    mode,
                 },
             );
         } else if ft.is_dir() {
@@ -86,17 +92,18 @@ fn walk(root: &Path, rel: &Path, map: &mut Snapshot) -> std::io::Result<()> {
                 FileEntry {
                     kind: FileKind::Dir,
                     hash: String::new(),
+                    mode,
                 },
             );
             walk(root, &child_rel, map)?;
         } else if ft.is_file() {
-            let bytes = fs::read(e.path())?;
-            let hash = hex(&Sha256::digest(&bytes));
+            let hash = hash_file(&e.path())?;
             map.insert(
                 rel_str,
                 FileEntry {
                     kind: FileKind::File,
                     hash,
+                    mode,
                 },
             );
         }
@@ -119,6 +126,20 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Diff {
         }
     }
     d
+}
+
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    let mut f = fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(&h.finalize()))
 }
 
 fn hex(bytes: &[u8]) -> String {

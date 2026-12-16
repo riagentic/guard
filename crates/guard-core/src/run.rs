@@ -7,6 +7,7 @@ use crate::diff::{self, Diff};
 use crate::policy::{Policy, Verdict};
 use crate::proxy::{self, DecisionEvent};
 use crate::secret_scan::Scanner;
+use crate::snapshot;
 use crate::util::TempDir;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -17,13 +18,16 @@ use std::time::Duration;
 pub trait Recorder {
     fn start(&mut self, agent: &str, project: &str) -> Result<(), String>;
     fn connect(&mut self, host: &str, verdict: &str, rule: &str) -> Result<(), String>;
-    fn finish(&mut self, code: i32, changed_files: &[String]) -> Result<(), String>;
+    fn finish(&mut self, code: i32, changed_files: &[String], snapshot: &str)
+    -> Result<(), String>;
 }
 
 pub struct RunOptions {
     pub home: PathBuf,
     pub project: PathBuf,
     pub agent: Vec<String>,
+    /// Folder where per-project snapshots are stored; `None` disables undo.
+    pub snapshot_root: Option<PathBuf>,
 }
 
 pub struct RunResult {
@@ -75,17 +79,50 @@ pub fn execute(
         &canaries,
     )?;
 
+    // Snapshot the project before the agent starts. If this fails, do not
+    // run the agent without undo cover (fail closed).
+    let mut pending = match &opts.snapshot_root {
+        Some(root) => match snapshot::begin(root, &project, policy.snapshot_limits()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                boxargs::cleanup_placeholders(&plan.placeholders);
+                return Err(format!("guard: cannot snapshot project (fail closed): {e}"));
+            }
+        },
+        None => None,
+    };
+    let before = match &pending {
+        Some(p) => p.before().clone(),
+        None => match diff::snapshot(&project) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(p) = pending.take() {
+                    p.discard();
+                }
+                boxargs::cleanup_placeholders(&plan.placeholders);
+                return Err(format!("guard: cannot read project: {e}"));
+            }
+        },
+    };
+
     let events: Arc<Mutex<Vec<DecisionEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut proxy = proxy::start(
+    let mut proxy = match proxy::start(
         &socket_path,
         policy.clone(),
         Scanner::new(&canaries),
         events.clone(),
-    )
-    .map_err(|e| format!("guard: network gate failed to start (fail closed): {e}"))?;
-
-    let before =
-        diff::snapshot(&project).map_err(|e| format!("guard: cannot read project: {e}"))?;
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(p) = pending.take() {
+                p.discard();
+            }
+            boxargs::cleanup_placeholders(&plan.placeholders);
+            return Err(format!(
+                "guard: network gate failed to start (fail closed): {e}"
+            ));
+        }
+    };
 
     // Relay command inside the box.
     let mut command: Vec<String> = vec![
@@ -102,7 +139,14 @@ pub fn execute(
     command.extend(opts.agent.iter().cloned());
     let argv = boxargs::argv(&plan, &command);
 
-    recorder.start(&opts.agent.join(" "), &project.to_string_lossy())?;
+    if let Err(e) = recorder.start(&opts.agent.join(" "), &project.to_string_lossy()) {
+        if let Some(p) = pending.take() {
+            p.discard();
+        }
+        proxy.stop();
+        boxargs::cleanup_placeholders(&plan.placeholders);
+        return Err(e);
+    }
 
     let child = Command::new("bwrap")
         .args(&argv)
@@ -113,9 +157,12 @@ pub fn execute(
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
+            if let Some(p) = pending.take() {
+                p.discard();
+            }
             boxargs::cleanup_placeholders(&plan.placeholders);
             proxy.stop();
-            let _ = recorder.finish(127, &[]);
+            let _ = recorder.finish(127, &[], "");
             return Err(format!(
                 "guard: cannot start bubblewrap (bwrap): {e} (fail closed)"
             ));
@@ -160,14 +207,26 @@ pub fn execute(
     let after = match diff::snapshot(&project) {
         Ok(a) => a,
         Err(e) => {
-            let _ = recorder.finish(code, &[]);
+            let _ = recorder.finish(code, &[], "");
             return Err(format!("guard: cannot read project after run: {e}"));
         }
     };
     let d = diff::diff(&before, &after);
-    recorder.finish(code, &d.lines())?;
+    let mut snapshot_id = String::new();
+    let mut snapshot_err: Option<String> = None;
+    if let Some(p) = pending.take() {
+        match p.finish(&opts.agent.join(" "), &d) {
+            Ok(Some(id)) => snapshot_id = id,
+            Ok(None) => {}
+            Err(e) => snapshot_err = Some(format!("guard: cannot save snapshot: {e}")),
+        }
+    }
+    recorder.finish(code, &d.lines(), &snapshot_id)?;
 
     if let Some(e) = stop_reason {
+        return Err(e);
+    }
+    if let Some(e) = snapshot_err {
         return Err(e);
     }
     Ok(RunResult { code, diff: d })

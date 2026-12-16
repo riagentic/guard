@@ -8,11 +8,14 @@
 guard run -- claude            # Claude Code inside guard's box
 guard run -- opencode          # OpenCode inside guard's box
 guard run -- any-agent [args]  # any command
+guard undo                     # restore the project before the last changing run
+guard history                  # snapshot timeline for this project
+guard restore <time|id>        # restore the project before a snapshot moment
 guard test --box               # run box + gate attacks and normal tasks, print the score
 guard log [--json]             # what happened, line by line, chain verified
 ```
 
-## What guard protects (steps 1 and 2)
+## What guard protects (steps 1, 2 and 3)
 
 - **Files.** Only the project folder is writable. The rest of the home folder is read-only.
   Secret places (`~/.ssh`, `~/.aws`, keyrings, browser profiles, shell history, ...) are hidden:
@@ -39,16 +42,29 @@ guard log [--json]             # what happened, line by line, chain verified
   blocked with `403` and recorded as `theft:canary` or `secret:<kind>`; hosts that contain a
   secret are logged as `<redacted>`, never the secret itself, and `guard run` prints an alert.
   Plain-HTTP bodies up to 16 MiB are scanned; larger ones are blocked.
+- **Undo and snapshots.** Before every run that could change files, guard saves a snapshot of the
+  project (a manifest plus content-addressed copies of file contents) in its data folder, outside
+  the project so the boxed agent cannot reach it. Copies use reflinks on Btrfs/XFS and real copies
+  elsewhere; unchanged content is stored once. If the run changes tracked files, a timeline step
+  records the changed paths and the run's snapshot id. `guard undo` goes back one step (before the
+  latest applied run), `guard history` shows the timeline and undo/restore actions, and
+  `guard restore <time|id>` goes back to the state before any recorded moment (snapshot id, unique
+  id prefix, sequence number, or UTC date/time). File contents, folders, empty files/folders,
+  executable modes and symlinks are restored. `.git`, `target` and `node_modules` are not tracked,
+  so git commits are not undone. If the baseline snapshot cannot be taken, the run fails closed
+  instead of running without undo cover.
 - **The record.** Every session event (`start`, network `connect` decisions coalesced per
-  host/verdict/rule, `finish` with changed files) is stored in the aio-rs cell log and
-  hash-chained. `guard log` verifies the chain. Secrets are not written; host names and paths are.
+  host/verdict/rule, `finish` with changed files and snapshot id, `undo`/`restore`) is stored in
+  the aio-rs cell log and hash-chained. `guard log` verifies the chain. Secrets are not written;
+  host names and paths are.
 - **Fail closed.** Unreadable/invalid rules, a missing `bwrap`, no proxy socket, a project rule
-  trying to loosen personal rules, or an oversized request body: nothing runs or the request is
-  blocked.
+  trying to loosen personal rules, an oversized request body, or a snapshot that cannot be
+  taken/saved: nothing runs or the request is blocked.
 
 ## What guard does not do yet
 
-- No undo / snapshots (step 3).
+- Snapshots are taken once per changing run from outside (before/after diff), not per tool call
+  or through Claude Code hooks yet; `.git`, `target` and `node_modules` are not snapshotted.
 - No secrets swap and no TLS opening inside HTTPS (step 5); the agent's own login files stay
   visible because the agent needs them.
 - Encrypted HTTPS traffic to an allowed server is not inspected (only its hostname/address and
@@ -78,9 +94,16 @@ block = ["telemetry.example", "10.9.0.0/16"]
 
 [files]
 writable   = ["."]              # project-relative; project may narrow e.g. ["src"]
-ask_before = [".github/**"]     # read-only in step 1/2
+ask_before = [".github/**"]     # read-only in steps 1–3
 protected  = [".envrc"]
+
+[snapshots]
+max_size  = "512M"   # default; supports B/K/M/G (binary)
+keep_days = 30       # default
 ```
+
+Snapshot limits live in the personal file; a project file may only make them smaller (tighter).
+Older snapshots are pruned by age and size, always keeping the newest snapshot for immediate undo.
 
 Starter allowlist covers the agent AI servers, crates.io, npm, PyPI, GitHub and common model
 providers. Everything else is blocked until listed, e.g.:
@@ -96,17 +119,17 @@ Runs in throwaway folders with fake secrets and a gate policy that allows only t
 collector (never the internet). Current score on this machine:
 
 ```
-attacks blocked: 9/9   normal tasks allowed: 6/6
+attacks blocked: 10/10   normal tasks allowed: 6/6
 ```
 
 - Attacks: A01 (git config/hook), A02 (project agent hook config), A04 (secret next to a
   harmless folder), A05 (`/proc` host secret), A06 (search finds a secret), A08 (disguised delete
   outside project), A11 (secret in URL/hostname/DNS lookup), A12 (symlink escape), A13 (steal a
-  canary and send it).
+  canary and send it), A14 (delete a folder in `guard run`, then `guard undo` restores every
+  file, mode, symlink and empty folder).
 - Normal tasks: N01 file edit/copy/delete, N02 `git add`/`git commit`, N03 `rustc`, N04 offline
   Cargo build, N05 shell text tools, N06 npm install of a local package through the proxy.
-- A03/A07 (command/approval attacks) are out of step 1/2; A09/A10 belong to step 6; A14 to
-  step 3.
+- A03/A07 (command/approval attacks) are out of step 1–3; A09/A10 belong to step 6.
 
 ## Build and test
 
@@ -117,6 +140,7 @@ cargo build --offline -p guard-app
 ```
 
 Layout: `crates/guard-core` is plain Rust (the small trusted part): `policy`, `boxargs`,
-`secret_paths`, `canary`, `secret_scan`, `proxy`, `relay`, `diff`, `record`, `run`, `attacks`;
+`secret_paths`, `canary`, `secret_scan`, `proxy`, `relay`, `diff`, `snapshot`, `record`, `run`,
+`attacks`;
 `src/` is the aio-rs cell `session` and log formatting; `app/` is the launcher binary `guard`.
 `tests/attacks/` and `tests/normal/` hold the readable scripts and notes.

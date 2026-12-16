@@ -21,6 +21,7 @@ impl Session {
             "allow",
             "guard:run",
             &format!("agent={agent}; project={project}"),
+            "",
         );
         Ok(())
     }
@@ -38,7 +39,7 @@ impl Session {
             matches!(verdict.as_str(), "allow" | "ask" | "block"),
             "verdict must be allow, ask or block"
         );
-        self.push(cx, "connect", &verdict, &rule, &host);
+        self.push(cx, "connect", &verdict, &rule, &host, "");
         Ok(())
     }
 
@@ -61,25 +62,89 @@ impl Session {
             &verdict,
             &rule,
             &format!("{action}: {detail}"),
+            "",
         );
         Ok(())
     }
 
-    /// Finish a session with its exit code and changed files.
-    pub fn finish(&mut self, cx: &aio::Cx, code: i32, changed_files: Vec<String>) -> aio::Result {
+    /// Finish a session with its exit code, changed files and snapshot id.
+    pub fn finish(
+        &mut self,
+        cx: &aio::Cx,
+        code: i32,
+        changed_files: Vec<String>,
+        snapshot: String,
+    ) -> aio::Result {
         let result = if changed_files.is_empty() {
             format!("exit={code}; no file changes")
         } else {
             format!("exit={code}; {}", changed_files.join(", "))
         };
-        self.push(cx, "finish", &format!("exit={code}"), "", &result);
+        self.push(
+            cx,
+            "finish",
+            &format!("exit={code}"),
+            "",
+            &result,
+            &snapshot,
+        );
+        Ok(())
+    }
+
+    /// Record an undo back to the state before one snapshot.
+    pub fn undo(
+        &mut self,
+        cx: &aio::Cx,
+        snapshot: String,
+        restored_files: Vec<String>,
+    ) -> aio::Result {
+        aio::ensure!(!snapshot.trim().is_empty(), "a snapshot id is needed");
+        let result = restore_result(&restored_files);
+        self.push(cx, "undo", "allow", "guard:undo", &result, &snapshot);
+        Ok(())
+    }
+
+    /// Record a restore to the state before a chosen snapshot time.
+    pub fn restore(
+        &mut self,
+        cx: &aio::Cx,
+        snapshot: String,
+        restored_files: Vec<String>,
+    ) -> aio::Result {
+        aio::ensure!(!snapshot.trim().is_empty(), "a snapshot id is needed");
+        let result = restore_result(&restored_files);
+        self.push(cx, "restore", "allow", "guard:restore", &result, &snapshot);
         Ok(())
     }
 }
 
+fn restore_result(files: &[String]) -> String {
+    if files.is_empty() {
+        "already matched snapshot".into()
+    } else {
+        files.join(", ")
+    }
+}
+
 impl Session {
-    fn push(&mut self, cx: &aio::Cx, action: &str, decision: &str, rule: &str, result: &str) {
-        let e = next_entry(&self.entries, cx.now(), action, decision, rule, result);
+    fn push(
+        &mut self,
+        cx: &aio::Cx,
+        action: &str,
+        decision: &str,
+        rule: &str,
+        result: &str,
+        snapshot: &str,
+    ) {
+        let e = next_entry(
+            &self.entries,
+            cx.now(),
+            action,
+            decision,
+            rule,
+            result,
+            snapshot,
+        );
         self.entries.push(e);
     }
 }
@@ -108,6 +173,7 @@ pub fn log_report(entries: &[RecordEntry], json: bool) -> (String, bool) {
         Column::left("action"),
         Column::left("decision"),
         Column::left("rule"),
+        Column::left("snapshot"),
         Column::left("result"),
         Column::left("hash"),
     ];
@@ -120,6 +186,7 @@ pub fn log_report(entries: &[RecordEntry], json: bool) -> (String, bool) {
                 e.action.clone(),
                 e.decision.clone(),
                 e.rule.clone(),
+                clip(&e.snapshot, 24),
                 clip(&e.result, 60),
                 e.hash.chars().take(12).collect(),
             ]
@@ -186,7 +253,11 @@ mod tests {
         .unwrap();
         h.call("connect", json!(["evil.example", "block", "default:block"]))
             .unwrap();
-        h.call("finish", json!([0, ["M README.md"]])).unwrap();
+        h.call(
+            "finish",
+            json!([0, ["M README.md"], "20261216T131500123Z-1"]),
+        )
+        .unwrap();
         let entries = h.read(|s| s.entries.clone());
         assert_eq!(entries.len(), 4);
         assert!(verify(&entries).is_ok());
@@ -194,6 +265,7 @@ mod tests {
         assert_eq!(entries[1].decision, "allow");
         assert_eq!(entries[2].decision, "block");
         assert_eq!(entries[3].action, "finish");
+        assert_eq!(entries[3].snapshot, "20261216T131500123Z-1");
         assert!(entries[2].prev == entries[1].hash);
 
         let (text, ok) = log_report(&entries, false);

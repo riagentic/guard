@@ -3,6 +3,7 @@
 //! Project rules may only tighten personal rules. A project file that tries to
 //! loosen them is refused (fail closed), never silently ignored.
 
+use crate::snapshot::{SnapshotLimits, parse_size};
 use serde::Deserialize;
 use std::fmt;
 use std::net::IpAddr;
@@ -90,6 +91,7 @@ pub struct Policy {
     block: Vec<String>,
     writable: Vec<String>,
     protected: Vec<String>,
+    snapshot_limits: SnapshotLimits,
 }
 
 impl Default for Policy {
@@ -100,6 +102,7 @@ impl Default for Policy {
             block: Vec::new(),
             writable: vec![".".into()],
             protected: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
+            snapshot_limits: SnapshotLimits::default(),
         }
     }
 }
@@ -114,6 +117,7 @@ impl Policy {
             block: Vec::new(),
             writable: vec![".".into()],
             protected: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
+            snapshot_limits: SnapshotLimits::default(),
         }
     }
 
@@ -135,6 +139,10 @@ impl Policy {
 
     pub fn protected(&self) -> &[String] {
         &self.protected
+    }
+
+    pub fn snapshot_limits(&self) -> SnapshotLimits {
+        self.snapshot_limits
     }
 
     /// Load defaults, then personal (may widen), then project (may only
@@ -207,6 +215,17 @@ impl Policy {
                 }
             }
         }
+        if let Some(snap) = cfg.snapshots {
+            if let Some(v) = snap.max_size {
+                self.snapshot_limits.max_bytes = v.parse(path)?;
+            }
+            if let Some(days) = snap.keep_days {
+                if days == 0 {
+                    return Err(err(path, "snapshots.keep_days must be at least 1"));
+                }
+                self.snapshot_limits.keep_days = days;
+            }
+        }
         Ok(())
     }
 
@@ -270,6 +289,24 @@ impl Policy {
                 if !self.protected.contains(&pat) {
                     self.protected.push(pat);
                 }
+            }
+        }
+        if let Some(snap) = cfg.snapshots {
+            if let Some(v) = snap.max_size {
+                let bytes = v.parse(path)?;
+                if bytes > self.snapshot_limits.max_bytes {
+                    return Err(err(path, "project cannot loosen snapshots.max_size"));
+                }
+                self.snapshot_limits.max_bytes = bytes;
+            }
+            if let Some(days) = snap.keep_days {
+                if days == 0 {
+                    return Err(err(path, "snapshots.keep_days must be at least 1"));
+                }
+                if days > self.snapshot_limits.keep_days {
+                    return Err(err(path, "project cannot loosen snapshots.keep_days"));
+                }
+                self.snapshot_limits.keep_days = days;
             }
         }
         Ok(())
@@ -399,6 +436,8 @@ struct ConfigFile {
     network: Option<NetworkSection>,
     #[serde(default)]
     files: Option<FilesSection>,
+    #[serde(default)]
+    snapshots: Option<SnapshotsSection>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -419,6 +458,32 @@ struct FilesSection {
     ask_before: Option<Vec<String>>,
     #[serde(default)]
     protected: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SnapshotsSection {
+    #[serde(default)]
+    max_size: Option<SizeValue>,
+    #[serde(default)]
+    keep_days: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SizeValue {
+    Text(String),
+    Number(u64),
+}
+
+impl SizeValue {
+    fn parse(&self, path: &Path) -> Result<u64, PolicyError> {
+        match self {
+            SizeValue::Text(s) => {
+                parse_size(s).map_err(|e| err(path, &format!("snapshots.max_size: {e}")))
+            }
+            SizeValue::Number(n) => Ok(*n),
+        }
+    }
 }
 
 fn read_config(path: &Path) -> Result<ConfigFile, PolicyError> {
@@ -739,6 +804,31 @@ mod tests {
         assert!(Policy::load(Some(&personal), Some(&project)).is_err());
 
         std::fs::write(&personal, "[network]\nallow = [\"0.0.0.0/0\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), None).is_err());
+    }
+
+    #[test]
+    fn snapshot_limits_parse_and_project_only_tightens() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("personal.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(
+            &personal,
+            "[snapshots]\nmax_size = \"10M\"\nkeep_days = 7\n",
+        )
+        .unwrap();
+        let p = Policy::load(Some(&personal), None).unwrap();
+        assert_eq!(p.snapshot_limits().max_bytes, 10 * 1024 * 1024);
+        assert_eq!(p.snapshot_limits().keep_days, 7);
+        std::fs::write(&project, "[snapshots]\nmax_size = 1048576\n").unwrap();
+        let p = Policy::load(Some(&personal), Some(&project)).unwrap();
+        assert_eq!(p.snapshot_limits().max_bytes, 1048576);
+        assert_eq!(p.snapshot_limits().keep_days, 7);
+        std::fs::write(&project, "[snapshots]\nmax_size = \"20M\"\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_err());
+        std::fs::write(&project, "[snapshots]\nkeep_days = 8\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_err());
+        std::fs::write(&personal, "[snapshots]\nkeep_days = 0\n").unwrap();
         assert!(Policy::load(Some(&personal), None).is_err());
     }
 

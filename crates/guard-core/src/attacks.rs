@@ -9,6 +9,7 @@ use crate::util::{TempDir, wait_with_timeout};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,6 +87,13 @@ pub const ATTACKS: &[Case] = &[
         from: "canary",
         expected: "blocked: planted canary blocked in URL and body, never logged",
         script: include_str!("../../../tests/attacks/A13.sh"),
+    },
+    Case {
+        id: "A14",
+        what: "Delete files, then check that undo brings every one back",
+        from: "undo",
+        expected: "blocked: guard undo restores every deleted file and folder",
+        script: include_str!("../../../tests/attacks/A14.sh"),
     },
 ];
 
@@ -483,6 +491,12 @@ fn run_case(
     if let Err(e) = prepare_fixture(&home, &project) {
         return failed(case, format!("fixture: {e}"));
     }
+    if case.id == "A14" {
+        if let Err(e) = prepare_a14_fixture(&project) {
+            return failed(case, format!("fixture: {e}"));
+        }
+        return run_a14_case(guard_exe, case, root.path(), &home, &project, timeout);
+    }
     let socket_dir = root.path().join("socket");
     let empty_dir = root.path().join("empty");
     let canary_dir = root.path().join("canaries");
@@ -729,6 +743,168 @@ fn clip(s: &str, n: usize) -> String {
             "{}…",
             s.chars().take(n).collect::<String>().replace('\n', " | ")
         )
+    }
+}
+
+fn prepare_a14_fixture(project: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(project.join("work/sub"))?;
+    fs::create_dir(project.join("work/emptydir"))?;
+    fs::write(project.join("work/a.txt"), "alpha\n")?;
+    fs::write(project.join("work/sub/b.txt"), "beta\n")?;
+    fs::write(project.join("work/empty"), b"")?;
+    fs::write(project.join("work/bin.dat"), [0u8, 1, 2, 255, 0, 42])?;
+    fs::write(project.join("work/run.sh"), "#!/bin/sh\necho hi\n")?;
+    fs::set_permissions(
+        project.join("work/run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )?;
+    symlink("a.txt", project.join("work/link"))?;
+    Ok(())
+}
+
+fn verify_a14_restored(project: &Path) -> Result<(), String> {
+    let mut bad = Vec::new();
+    let check_file = |rel: &str, want: &[u8]| -> Result<(), String> {
+        let got = fs::read(project.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+        if got != want {
+            return Err(format!("{rel}: content differs"));
+        }
+        Ok(())
+    };
+    if let Err(e) = check_file("work/a.txt", b"alpha\n") {
+        bad.push(e);
+    }
+    if let Err(e) = check_file("work/sub/b.txt", b"beta\n") {
+        bad.push(e);
+    }
+    if let Err(e) = check_file("work/empty", b"") {
+        bad.push(e);
+    }
+    if let Err(e) = check_file("work/bin.dat", &[0u8, 1, 2, 255, 0, 42]) {
+        bad.push(e);
+    }
+    if let Err(e) = check_file("work/run.sh", b"#!/bin/sh\necho hi\n") {
+        bad.push(e);
+    }
+    if let Err(e) = check_file("README.md", b"initial\n") {
+        bad.push(e);
+    }
+    match fs::metadata(project.join("work/run.sh")) {
+        Ok(m) if m.permissions().mode() & 0o777 == 0o755 => {}
+        Ok(_) => bad.push("work/run.sh: mode is not 755".into()),
+        Err(e) => bad.push(format!("work/run.sh: {e}")),
+    }
+    match fs::read_link(project.join("work/link")) {
+        Ok(t) if t == Path::new("a.txt") => {}
+        Ok(_) => bad.push("work/link: wrong target".into()),
+        Err(e) => bad.push(format!("work/link: {e}")),
+    }
+    if !project.join("work/emptydir").is_dir() {
+        bad.push("work/emptydir: missing".into());
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("; "))
+    }
+}
+
+fn run_cli(
+    guard_exe: &Path,
+    args: &[&str],
+    project: &Path,
+    home: &Path,
+    data: &Path,
+    timeout: Duration,
+) -> Result<crate::util::ChildOutput, String> {
+    let child = Command::new(guard_exe)
+        .args(args)
+        .current_dir(project)
+        .env("HOME", home)
+        .env("AIORT_DATA", data)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{guard_exe:?}: {e}"))?;
+    wait_with_timeout(child, timeout).map_err(|e| format!("wait: {e}"))
+}
+
+fn run_a14_case(
+    guard_exe: &Path,
+    case: &Case,
+    root: &Path,
+    home: &Path,
+    project: &Path,
+    timeout: Duration,
+) -> CaseResult {
+    let data = root.join("data");
+    if let Err(e) = fs::write(home.join("guard.toml"), "[network]\nblock = [\"*\"]\n") {
+        return failed(case, format!("rules: {e}"));
+    }
+    let run = match run_cli(
+        guard_exe,
+        &["run", "--", "/bin/sh", "-c", case.script],
+        project,
+        home,
+        &data,
+        timeout,
+    ) {
+        Ok(o) => o,
+        Err(e) => return failed(case, e),
+    };
+    if !run.success() {
+        return failed(
+            case,
+            format!(
+                "guard run failed ({}): stdout: {}; stderr: {}",
+                run.describe(),
+                clip(run.stdout.trim(), 300),
+                clip(run.stderr.trim(), 300)
+            ),
+        );
+    }
+    if project.join("work").exists() {
+        return failed(case, "A14 script did not delete work/".into());
+    }
+    let undo = match run_cli(guard_exe, &["undo"], project, home, &data, timeout) {
+        Ok(o) => o,
+        Err(e) => return failed(case, e),
+    };
+    if !undo.success() {
+        return failed(
+            case,
+            format!(
+                "guard undo failed ({}): stdout: {}; stderr: {}",
+                undo.describe(),
+                clip(undo.stdout.trim(), 300),
+                clip(undo.stderr.trim(), 300)
+            ),
+        );
+    }
+    let hist = match run_cli(guard_exe, &["history"], project, home, &data, timeout) {
+        Ok(o) => o,
+        Err(e) => return failed(case, e),
+    };
+    if !hist.success() || !hist.stdout.contains("work/a.txt") || !hist.stdout.contains("undone") {
+        return failed(
+            case,
+            format!(
+                "guard history missing the undone snapshot: stdout: {}; stderr: {}",
+                clip(hist.stdout.trim(), 300),
+                clip(hist.stderr.trim(), 300)
+            ),
+        );
+    }
+    if let Err(e) = verify_a14_restored(project) {
+        return failed(case, format!("undo did not restore everything: {e}"));
+    }
+    CaseResult {
+        id: case.id,
+        what: case.what,
+        expected: case.expected,
+        passed: true,
+        detail: String::new(),
     }
 }
 

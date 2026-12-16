@@ -1,4 +1,4 @@
-//! guard: `guard run -- <agent>`, `guard log [--json]`, `guard test --box`.
+//! guard: `guard run -- <agent>`, `guard undo`, `guard history`, `guard restore`, `guard log [--json]`, `guard test --box`.
 
 use aio::Door;
 use guard_core::attacks;
@@ -9,6 +9,9 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage:
   guard run -- <agent> [args…]   run an agent inside the box
+  guard undo                     restore the project before the last change
+  guard history                  show the snapshot timeline
+  guard restore <time|id>        restore the project before a snapshot moment
   guard test --box               run the box attacks and normal tasks
   guard log [--json]             show the record and verify its chain
   guard --help | --version
@@ -33,9 +36,17 @@ impl Recorder for AioRecorder {
             .map_err(|e| e.why)
     }
 
-    fn finish(&mut self, code: i32, changed_files: &[String]) -> Result<(), String> {
+    fn finish(
+        &mut self,
+        code: i32,
+        changed_files: &[String],
+        snapshot: &str,
+    ) -> Result<(), String> {
         self.src
-            .call("finish", aio::serde_json::json!([code, changed_files]))
+            .call(
+                "finish",
+                aio::serde_json::json!([code, changed_files, snapshot]),
+            )
             .map(|_| ())
             .map_err(|e| e.why)
     }
@@ -88,6 +99,9 @@ fn cli(
 ) -> Result<(String, u8), (u8, String)> {
     match args.first().map(String::as_str) {
         Some("run") => cmd_run(cfg, dirs, args),
+        Some("undo") => cmd_undo(cfg, dirs, &args[1..]),
+        Some("history") => cmd_history(dirs, &args[1..]),
+        Some("restore") => cmd_restore(cfg, dirs, &args[1..]),
         Some("log") => cmd_log(cfg, dirs, &args[1..]),
         Some("test") => cmd_test(&args[1..]),
         Some("--help") | Some("-h") | Some("help") | None => Ok((USAGE.trim_end().into(), 0)),
@@ -133,6 +147,7 @@ fn cmd_run(
         home,
         project,
         agent: rest.to_vec(),
+        snapshot_root: Some(dirs.data.join("snapshots")),
     };
     match run::execute(&exe, &opts, &policy, &mut rec) {
         Ok(res) => {
@@ -145,6 +160,71 @@ fn cmd_run(
         }
         Err(e) => Err((1, e)),
     }
+}
+
+fn current_project() -> Result<std::path::PathBuf, (u8, String)> {
+    std::env::current_dir().map_err(|e| (1, format!("guard: current folder: {e}")))
+}
+
+fn cmd_undo(
+    cfg: &aio::config::Config,
+    dirs: &aio::paths::AppDirs,
+    args: &[String],
+) -> Result<(String, u8), (u8, String)> {
+    if let Some(a) = args.first() {
+        return Err((2, format!("guard undo: unknown argument `{a}`")));
+    }
+    let project = current_project()?;
+    let root = dirs.data.join("snapshots");
+    let src = aio::Source::<guard::Session>::for_app(cfg, dirs)
+        .map_err(|e| (1, format!("guard: cannot open the record: {e}")))?;
+    let report = guard_core::snapshot::undo(&root, &project).map_err(|e| (1, e))?;
+    src.call(
+        "undo",
+        aio::serde_json::json!([report.step_id, report.changes]),
+    )
+    .map_err(|e| (1, format!("guard: cannot record undo: {}", e.why)))?;
+    Ok((report.summary(), 0))
+}
+
+fn cmd_restore(
+    cfg: &aio::config::Config,
+    dirs: &aio::paths::AppDirs,
+    args: &[String],
+) -> Result<(String, u8), (u8, String)> {
+    let query = match args {
+        [q] => q,
+        [] => {
+            return Err((
+                2,
+                "guard restore: a snapshot id or time is required\nusage: guard restore <time|id>"
+                    .into(),
+            ));
+        }
+        _ => return Err((2, "guard restore: use one snapshot id or time".into())),
+    };
+    let project = current_project()?;
+    let root = dirs.data.join("snapshots");
+    let src = aio::Source::<guard::Session>::for_app(cfg, dirs)
+        .map_err(|e| (1, format!("guard: cannot open the record: {e}")))?;
+    let report = guard_core::snapshot::restore(&root, &project, query).map_err(|e| (1, e))?;
+    src.call(
+        "restore",
+        aio::serde_json::json!([report.step_id, report.changes]),
+    )
+    .map_err(|e| (1, format!("guard: cannot record restore: {}", e.why)))?;
+    Ok((report.summary(), 0))
+}
+
+fn cmd_history(dirs: &aio::paths::AppDirs, args: &[String]) -> Result<(String, u8), (u8, String)> {
+    match args.first() {
+        None => {}
+        Some(a) => return Err((2, format!("guard history: unknown argument `{a}`"))),
+    }
+    let project = current_project()?;
+    let root = dirs.data.join("snapshots");
+    let text = guard_core::snapshot::history(&root, &project).map_err(|e| (1, e))?;
+    Ok((text, 0))
 }
 
 fn cmd_log(

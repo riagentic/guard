@@ -164,3 +164,29 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
   URL and POST body, collector never receives it, record never contains it) added; N06 installs a
   tiny npm package from a local registry through the proxy. `guard test --box`: **9/9 attacks,
   6/6 normal**; `cargo test --offline --workspace`: **27 tests**.
+
+## Step 3: undo, snapshots, timeline (done 2026-12-16)
+
+- **Snapshot store** (`snapshot.rs`): per-project store under the app data folder
+  (`<data>/snapshots/<project-key>/`), outside the project and unreachable from the box. Before each
+  run guard stores a manifest of the project (tracked paths, kind, mode, SHA-256) and
+  content-addressed file objects; Linux `FICLONE` reflinks are used when the filesystem supports
+  them (Btrfs/XFS) and real copies otherwise. Unchanged objects are stored once; `Pending::finish`
+  adds a timeline step only if the run changed tracked files.
+- **Undo / history / restore**: `guard undo` restores the state before the latest applied step;
+  `guard restore <time|id>` restores before any step by snapshot id/prefix, sequence number or UTC
+  date/time; `guard history` prints the timeline and undo/restore actions. Restore checks every
+  object hash and manifest path before touching the project, refuses symlink-parent traversal,
+  removes gone/wrong-kind paths deepest-first, restores dirs/files/symlinks and applies folder
+  modes last. Steps record which earlier steps were applied when created so restores update status
+  correctly.
+- **Retention**: `[snapshots] max_size` (default 512M, B/K/M/G units) and `keep_days` (default 30)
+  in `guard.toml`; project rules may only tighten them. Pruning removes old steps/manifests and
+  garbage-collects unreferenced objects, keeping the newest snapshot for immediate undo.
+- **Record**: `RecordEntry` now carries the snapshot id (hash format v2; v1 records still verify);
+  `finish` records the snapshot id and `undo`/`restore` are recorded as actions in the chain.
+  `guard log` shows a snapshot column.
+- **A14**: `tests/attacks/A14.sh` deletes `work/` inside `guard run`; the harness runs `guard
+  undo`, checks `guard history` and verifies contents, binary/empty/executable files, symlink and
+  empty folder are restored. `guard test --box`: **10/10 attacks, 6/6 normal**; `cargo test
+  --offline --workspace`: **33 tests**.
