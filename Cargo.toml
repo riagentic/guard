@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [".", "app", "crates/guard-core"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+aio = { package = "aio-rs", version = "0.7.2", features = ["outbound"] }
+aio-shell = { package = "aio-rs-shell", version = "0.7.2", default-features = false }
+
+[package]
+name = "guard"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aio = { workspace = true }
+guard-core = { path = "crates/guard-core" }
+
+[profile.release]
+lto = true
+opt-level = "z"
+strip = true
+codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.desktop-dev]
+inherits = "dev"
+strip = false
+debug-assertions = false
+overflow-checks = false

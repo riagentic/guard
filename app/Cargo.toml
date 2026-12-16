@@ -1,0 +1,15 @@
+[package]
+name = "guard-app"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "guard"
+path = "src/main.rs"
+
+[dependencies]
+guard = { path = ".." }
+guard-core = { path = "../crates/guard-core" }
+aio = { workspace = true }
+aio-shell = { workspace = true }

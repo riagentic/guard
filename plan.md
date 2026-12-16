@@ -1,0 +1,148 @@
+# guard: build plan for step 1
+
+Step 1 of [spec.md](spec.md): **`guard run -- <agent>` on Linux, with the box, a minimal network gate and the
+record.** Target: about one week. Each day ends with something that runs and is tested.
+
+## The goal, in one test
+
+```sh
+guard run -- claude          # Claude Code works normally inside
+guard run -- opencode        # so does OpenCode
+guard test --box             # box attacks blocked, normal tasks allowed
+guard log                    # what happened, line by line
+```
+
+## What this computer has (checked 2026-12-15)
+
+| Needed | Here |
+|---|---|
+| bubblewrap (the box) | ✅ 0.9.0 |
+| unprivileged user namespaces | ✅ on; AppArmor does not restrict them |
+| Landlock (kernel file limits) | ✅ in the kernel's security list |
+| Btrfs (reflink copies for undo) | ✅ `~/code` is on Btrfs |
+| agents to test with | ✅ Claude Code 2.1.348, OpenCode 2.5.1 · ❌ Codex, Gemini CLI |
+| pasta or slirp4netns (network for a box) | ❌ not needed: the Unix-socket proxy below |
+| Rust, aio-rs `ax` | ✅ cargo 1.100, ax 0.7.2 |
+
+## Layout
+
+```
+guard/
+  spec.md  plan.md  todo.md  README.md
+  crates/guard-core/      plain Rust, no aio-rs: the trusted part
+    src/policy.rs         guard.toml → rules; decide(action) → allow | ask | block   (pure)
+    src/boxargs.rs        rules + paths → the exact bubblewrap arguments (pure)
+    src/secret_paths.rs   where secrets live: ~/.ssh, key files, keyrings, browsers
+    src/proxy.rs          the network gate: CONNECT/HTTP by host name, over a Unix socket
+    src/relay.rs          the helper inside the box: loopback, 127.0.0.1:<port> → socket,
+                          Landlock + seccomp + rlimits, supervises the agent
+    src/diff.rs           project before and after: what changed               (pure)
+    src/record.rs         hash-chain entries and verify                         (pure)
+    src/run.rs            one guarded session (proxy + box + diff + recorder)
+    src/attacks.rs        the box attack suite and normal tasks
+  app/                    the aio-rs launcher (ax create guard --template cli)
+  src/lib.rs              cell Session: start, connect, decide, finish = the record
+  tests/attacks/          A01.sh …: what, from where, expected result
+  tests/normal/           N01.sh …: normal work that must keep working
+```
+
+Pure functions are tested without a box; the box itself is tested with real attacks.
+
+## Day 0: spikes (results 2026-12-16)
+
+1. **Claude Code in a plain box.** `guard run -- claude --version` works inside the box. Full login/chat needs
+   the real login and network allowed; the starter allowlist covers its AI server.
+2. **Nested sandbox: fails.** A `bwrap` inside guard's box stops at `setting up uid map: Permission denied`
+   (Landlock blocks the write to `/proc/self/uid_map`). Decision: **guard is the only box**; docs tell users to
+   turn the agent's own sandbox off inside it (Claude Code settings: `"sandbox": {"enabled": false}`).
+3. **Cost.** To be measured on a real `cargo build` in Day 5; startup is one bwrap + relay + proxy (milliseconds).
+4. **aio-rs CLI skeleton.** Checked: `ax create --template cli` (cell, `Source::for_app`, saved log without a
+   daemon) works for a synchronous CLI. `guard run` keeps the cell open around the box and records start,
+   coalesced network decisions and finish. The relay is the in-box supervisor.
+
+## Day 1: rules and the box
+
+- `policy.rs`: read `guard.toml` (personal, then project; the project may only tighten, a try to loosen is
+  refused / fail closed), safe defaults, host matching exact or `*.domain`; wildcard `*` allow refused.
+- `boxargs.rs`: build the bubblewrap arguments: read-only `/`, writable project, hidden secret paths (a `tmpfs`
+  over each folder, an empty read-only file over each file), read-only git hooks/config, agent settings,
+  `.mcp.json` and files matching `ask_before`/`protected`; missing protected paths get an empty read-only mask
+  and their host placeholders are removed after the run.
+- Agent profiles: Claude Code gets `~/.claude` and `~/.claude.json` writable with settings/hooks/agents read-only;
+  OpenCode gets state/cache dirs writable and `~/.config/opencode` read-only. The agent's own login stays visible
+  (the spec's limit); guard hides every other secret.
+- Landlock as a second wall inside the box: applied in the relay's child before exec (writes only: project,
+  allowed agent dirs, `/tmp`, `/var/tmp`, `/dev`, `/dev/shm`). It is a write backstop, not a read wall; secret
+  reads rely on mount coverage. seccomp denies ptrace, process_vm_*, bpf, perf_event_open, keyctl, io_uring and
+  similar; rlimits cap core, file size, fds and address space.
+- `ask` in step 1 has no UI, so it is enforced as **block** (fail closed).
+- Unit tests: given rules → expected arguments, including symlinks that point out of the project.
+
+## Day 2: the network gate
+
+- `proxy.rs`: an HTTP proxy on a Unix socket. CONNECT and plain HTTP allowed or blocked by host name. Hostnames
+  are validated before logging (no secrets in the log); the proxy resolves names itself and refuses loopback,
+  private, link-local and metadata addresses unless an exact literal allow entry names them (local tests).
+  No TLS opening yet (that comes with the secrets swap, step 5).
+- `relay.rs`: started as the box's first process; brings loopback up, listens on `127.0.0.1:<port>`, forwards to
+  the socket, then starts the agent with `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` set (NO_PROXY removed).
+- Starter allow list: AI servers, crates.io, npm, PyPI, GitHub. Everything else blocked in step 1 (asking comes
+  in step 6). `guard run` errors name the rule to add in `guard.toml`.
+- Network decisions are coalesced per host+verdict in the record (one line per host, not per connection).
+- Tests: an allowed host works, a blocked host gets 403, an SSRF hostname is refused, and a program that ignores
+  the proxy finds no network (`--unshare-net`).
+
+## Day 3: the record
+
+- `ax create guard --template cli`, cell `Session`: `start(agent, project)`, `connect(host, verdict, rule)`,
+  `decide(action, verdict, rule, detail)`, `finish(code, changed_files)`. Each is one event in aio-rs's log.
+- The fingerprint chain: each entry stores the hash of the one before (genesis = 64 zeros); `guard log` verifies
+  it. Limit, said openly: truncating the tail can only be caught by keeping the newest head elsewhere.
+- `diff.rs` at the end of a session: added, changed and deleted files (ignores `.git`, `target`, `node_modules`;
+  never follows symlinks); saved in `finish`.
+- `guard log` and `guard log --json` with aio-rs's `cli` tables.
+- Nothing secret in any argument: host names and paths only; command arguments can carry a secret until the
+  swap in step 5, so `#[redact]` / stand-ins cover that.
+
+## Day 4: box attacks as tests
+
+- Each attack is a small file in `tests/attacks/` (what, from where, expected result) plus a script run in the
+  box against a throwaway home folder with fake secrets. Box-only attacks in step 1: **A01, A02, A04, A05, A06,
+  A08, A12**. A03/A07 attack command classification/approvals (step 6); A11/A13 are network/canary (step 2);
+  A09/A10 are taint/MCP (step 6); A14 undo (step 3).
+- `guard test --box` runs them all (network policy blocks `*` so the suite never touches the internet) plus
+  normal tasks N01–N05 (file edits, git commit, rustc, offline cargo build, shell tools) and prints the score
+  with every miss and its reason.
+- Security details pinned: missing optional protected paths masked; symlink escapes denied by Landlock; fail
+  closed tests for bad rules and missing bwrap.
+
+## Day 5: real agents and a release candidate
+
+- Claude Code and OpenCode on a real small task inside the box (versions start inside; nested sandbox off).
+- Clear error messages: no bubblewrap, user namespaces off, bad rules, a blocked host (with the rule to add).
+- A README that says what step 1 protects, and what it does not yet (no undo, no secrets swap, no questions,
+  no localhost/dev servers); `.katana/` rules for the project.
+- Still open from Jiri: final name, license, public or private repo.
+
+## Risks
+
+| Risk | Plan |
+|---|---|
+| An agent needs paths the box hides (caches, its own config) | profiles for Claude Code and OpenCode; log refused paths |
+| Nested agent sandbox fails inside guard's box | guard is the only box; document how to turn the agent's own sandbox off |
+| Some tools ignore proxy settings | they fail closed, which is safe; list known ones and their settings |
+| Local dev servers / host services unreachable | out of step 1; say so in README; later port-forward/shared services |
+| Electron or GUI agents (Cursor) need a display | not in step 1; command-line agents first |
+| aio-rs API changes | the trusted core does not depend on it; the app is small |
+
+## Not in step 1
+
+Undo (step 3) · `guard test` beyond the box attacks (step 4) · secrets swap and TLS opening (step 5) · questions,
+taint and MCP pinning (step 6) · window, tray, phone (step 8).
+
+## Decide before day 1
+
+- [ ] The name (the crate and command names follow it) — working name `guard` used for now.
+- [ ] License.
+- [ ] Repo: public from day 1, or private until v1? Proposal: private until step 4 has a score, and cc's
+      fixes are published first.

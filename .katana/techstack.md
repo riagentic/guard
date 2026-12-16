@@ -1,0 +1,6 @@
+# Techstack
+- Rust (edition 2024).
+- `crates/guard-core`: plain Rust, no aio-rs: policy, bubblewrap args, secret paths, proxy, relay, diff, hash chain, attack suite.
+- `src/lib.rs`: aio-rs 0.7.2 CLI cell `session` (start, connect, decide, finish) persisted in the aio-rs event log; `app/` is the `guard` launcher.
+- Linux: bubblewrap, Landlock (write backstop applied in the relay child), seccomp, rlimits, empty network namespace.
+- Test-only dependencies: tempfile.

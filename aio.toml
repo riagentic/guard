@@ -1,0 +1,13 @@
+[app]
+id = "guard"
+name = "guard"
+mode = "cli"
+version = "0.1"
+lang = "en"
+dir = "ltr"
+
+[history]
+keep = "90d"
+
+[capabilities]
+network = []
