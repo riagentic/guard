@@ -55,9 +55,15 @@ jobs:
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
+          shopt -s nullglob
+          assets=(dist/*.tar.gz dist/*.sha256)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "no release assets found" >&2
+            exit 1
+          fi
           if gh release view "$GITHUB_REF_NAME" -R "$repo" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* -R "$repo" --clobber
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" -R "$repo" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* -R "$repo" \
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" -R "$repo" \
               --title "guard $GITHUB_REF_NAME" --generate-notes
           fi
