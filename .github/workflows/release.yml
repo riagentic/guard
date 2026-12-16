@@ -3,6 +3,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -29,13 +30,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION=$(sed -n '/^\[package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          fi
+          test -n "${VERSION}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
       - name: Build
         run: cargo build --release --locked -p guard-app
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${{ steps.version.outputs.version }}"
           ASSET="guard-${VERSION}-${{ matrix.arch }}-${{ matrix.target }}.tar.gz"
           mkdir -p dist/package
           cp target/release/guard dist/package/guard
@@ -48,7 +61,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v4
         with:
-          name: guard-${{ matrix.arch }}
+          name: guard-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -56,6 +69,19 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION=$(sed -n '/^\[package\]/,/^\[/p' Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          fi
+          test -n "${VERSION}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -67,15 +93,17 @@ jobs:
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
+          TAG="v${{ steps.version.outputs.version }}"
           shopt -s nullglob
-          assets=(dist/*.tar.gz dist/*.sha256)
-          if [ "${#assets[@]}" -eq 0 ]; then
-            echo "no release assets found" >&2
+          tarballs=(dist/*.tar.gz)
+          if [ "${#tarballs[@]}" -ne 4 ]; then
+            echo "expected 4 release tarballs, got ${#tarballs[@]}" >&2
             exit 1
           fi
-          if gh release view "$GITHUB_REF_NAME" -R "$repo" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" -R "$repo" --clobber
+          assets=(dist/*.tar.gz dist/*.sha256)
+          if gh release view "$TAG" -R "$repo" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" -R "$repo" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" -R "$repo" \
-              --title "guard $GITHUB_REF_NAME" --generate-notes
+            gh release create "$TAG" "${assets[@]}" -R "$repo" \
+              --title "guard ${TAG}" --generate-notes --target "${GITHUB_SHA}"
           fi
