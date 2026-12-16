@@ -171,7 +171,7 @@ fn cmd_test(args: &[String]) -> Result<(String, u8), (u8, String)> {
     if !box_only {
         return Err((
             2,
-            "guard test: only --box is available in step 1\nusage: guard test --box".into(),
+            "guard test: only --box is available\nusage: guard test --box".into(),
         ));
     }
     let exe =

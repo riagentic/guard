@@ -1,11 +1,23 @@
 //! Rules + paths -> the exact bubblewrap arguments (and the list of writable
 //! directories for Landlock, and placeholder paths to clean up).
 
+use crate::canary;
 use crate::policy::Policy;
 use crate::secret_paths;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Temporary host folders a box plan mounts from.
+#[derive(Clone, Debug)]
+pub struct BoxDirs<'a> {
+    /// Mounted read-only at `/run/guard`; holds the proxy Unix socket.
+    pub socket_dir: &'a Path,
+    /// Existing empty folder used to mask missing protected paths.
+    pub empty_dir: &'a Path,
+    /// Host folder where fake canary files are written for secret mounts.
+    pub canary_dir: &'a Path,
+}
 
 #[derive(Clone, Debug)]
 pub struct BoxPlan {
@@ -28,21 +40,21 @@ pub fn argv(plan: &BoxPlan, command: &[String]) -> Vec<String> {
     v
 }
 
-/// Build the mount plan. `socket_dir` is mounted read-only at `/run/guard`
-/// (the Unix socket lives there); `empty_dir` is an existing empty dir used
-/// to mask missing protected directories and secret directories.
+/// Build the mount plan. Hidden secret paths are replaced inside the box by
+/// read-only decoy files containing the session canary token.
 pub fn plan(
     policy: &Policy,
     home: &Path,
     project: &Path,
     agent: Option<&str>,
-    socket_dir: &Path,
-    empty_dir: &Path,
+    dirs: &BoxDirs,
+    canaries: &[String],
 ) -> Result<BoxPlan, String> {
     let home = absolute(home)?;
     let project = absolute(project)?;
-    let socket_dir = absolute(socket_dir)?;
-    let empty_dir = absolute(empty_dir)?;
+    let socket_dir = absolute(dirs.socket_dir)?;
+    let empty_dir = absolute(dirs.empty_dir)?;
+    let canary_dir = absolute(dirs.canary_dir)?;
     if !project.is_dir() {
         return Err(format!("project folder not found: {}", project.display()));
     }
@@ -131,34 +143,54 @@ pub fn plan(
         push(&mut args, &home.to_string_lossy());
     }
 
-    // Hide secrets: tmpfs over secret dirs, an empty file over secret files.
-    // If a secret path is a symlink, hide its canonical target too.
-    let mut secret_targets: Vec<PathBuf> = Vec::new();
+    // Hide real secrets: over each secret path mount a read-only decoy with a
+    // fake canary key (or an empty mask if no canary was generated). If a
+    // secret path is a symlink, hide its canonical target too.
+    let token = canaries.first().map(String::as_str);
+    let mut secret_targets: Vec<(PathBuf, String)> = Vec::new();
+    let mut decoy_idx = 0usize;
     for secret in secret_paths::existing(&home) {
         let meta =
             fs::symlink_metadata(&secret).map_err(|e| format!("{}: {e}", secret.display()))?;
+        let rel = secret
+            .strip_prefix(&home)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| secret.to_string_lossy().into_owned());
         if meta.file_type().is_symlink() {
-            // Hide the target; the symlink then leads to the empty mask.
             if let Ok(real) = fs::canonicalize(&secret)
-                && !secret_targets.contains(&real)
+                && !secret_targets.iter().any(|(t, _)| t == &real)
             {
-                secret_targets.push(real);
+                secret_targets.push((real, rel));
             }
         } else if meta.is_dir() {
-            if !secret_targets.contains(&secret) {
-                secret_targets.push(secret);
+            if !secret_targets.iter().any(|(t, _)| t == &secret) {
+                secret_targets.push((secret, rel));
             }
         } else {
             let s = secret.to_string_lossy().into_owned();
-            push(&mut args, "--ro-bind");
-            push(&mut args, &empty_file_s);
-            push(&mut args, &s);
+            if let Some(token) = token {
+                let decoy = prepare_decoy(&canary_dir, decoy_idx, &rel, false, token)?;
+                decoy_idx += 1;
+                push(&mut args, "--ro-bind");
+                push(&mut args, &decoy.to_string_lossy());
+                push(&mut args, &s);
+            } else {
+                push(&mut args, "--ro-bind");
+                push(&mut args, &empty_file_s);
+                push(&mut args, &s);
+            }
         }
     }
-    for target in secret_targets {
+    for (target, rel) in secret_targets {
         let s = target.to_string_lossy().into_owned();
         let is_dir = fs::metadata(&target).map(|m| m.is_dir()).unwrap_or(false);
-        if is_dir {
+        if let Some(token) = token {
+            let decoy = prepare_decoy(&canary_dir, decoy_idx, &rel, is_dir, token)?;
+            decoy_idx += 1;
+            push(&mut args, "--ro-bind");
+            push(&mut args, &decoy.to_string_lossy());
+            push(&mut args, &s);
+        } else if is_dir {
             push(&mut args, "--tmpfs");
             push(&mut args, &s);
         } else {
@@ -340,6 +372,28 @@ pub fn plan(
         project,
         agent: agent.map(str::to_string),
     })
+}
+
+fn prepare_decoy(
+    base: &Path,
+    idx: usize,
+    rel: &str,
+    is_dir: bool,
+    token: &str,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let p = base.join(format!("s{idx}"));
+    if is_dir {
+        fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        for (name, content) in canary::decoy_files(rel, token) {
+            let f = p.join(&name);
+            fs::write(&f, content.as_bytes()).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+    } else {
+        fs::write(&p, canary::decoy_file(rel, token).as_bytes())
+            .map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    Ok(p)
 }
 
 fn protect_missing(
@@ -540,7 +594,14 @@ mod tests {
         fs::create_dir_all(&empty).unwrap();
 
         let p = Policy::default();
-        let plan = plan(&p, &home, &project, Some("claude"), &sock, &empty).unwrap();
+        let canary_dir = root.join("canaries");
+        let dirs = BoxDirs {
+            socket_dir: &sock,
+            empty_dir: &empty,
+            canary_dir: &canary_dir,
+        };
+        let token = "guard-canary-testtoken";
+        let plan = plan(&p, &home, &project, Some("claude"), &dirs, &[token.into()]).unwrap();
         let a = plan.args.join(" ");
         assert!(a.contains("--unshare-net"), "{a}");
         assert!(a.contains("--unshare-pid"), "{a}");
@@ -549,7 +610,25 @@ mod tests {
             project.display(),
             project.display()
         )));
-        assert!(a.contains(&format!("--tmpfs {}", home.join(".ssh").display())));
+        // ~/.ssh is replaced by a read-only decoy directory containing a canary, not real keys.
+        let ssh = home.join(".ssh");
+        let ssh_arg = format!(
+            "--ro-bind {} {}",
+            canary_dir.join("s0").display(),
+            ssh.display()
+        );
+        assert!(a.contains(&ssh_arg), "{a}");
+        assert!(canary_dir.join("s0/id_rsa").exists());
+        assert!(
+            fs::read_to_string(home.join(".ssh/id_rsa"))
+                .unwrap()
+                .contains("FAKE")
+        );
+        assert!(
+            fs::read_to_string(canary_dir.join("s0/id_rsa"))
+                .unwrap()
+                .contains(token)
+        );
         assert!(a.contains(&format!(
             "--ro-bind {} {}",
             project.join(".git/config").display(),

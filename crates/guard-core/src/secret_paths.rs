@@ -6,8 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// Relative to home. Directories are mounted empty (tmpfs); files are
-/// replaced by /dev/null. Missing paths are skipped (home is read-only, so
+/// Relative to home. Inside the box each existing path is replaced by a
+/// read-only decoy holding the session canary key (a tmpfs empty mask if no
+/// canary was generated). Missing paths are skipped (home is read-only, so
 /// they cannot be created inside the box).
 pub const SECRET_PATHS: &[&str] = &[
     ".ssh",

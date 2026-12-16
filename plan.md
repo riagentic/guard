@@ -146,3 +146,21 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
 - [ ] License.
 - [ ] Repo: public from day 1, or private until v1? Proposal: private until step 4 has a score, and cc's
       fixes are published first.
+
+## Step 2: gate hardening + canaries (done 2026-12-16)
+
+- **Address rules**: `guard.toml` network patterns accept IP literals and CIDRs (`10.0.0.0/8`,
+  `127.0.0.1`); project rules may only narrow them; `block`/`ask` rules matching a resolved IP
+  override a hostname allow; explicit literal/CIDR allow entries are the only SSRF exceptions.
+- **Secret scanning** (`secret_scan.rs`): before DNS resolution or connection, the gate scans the
+  hostname, URL/request line, headers, plain-HTTP body (up to 16 MiB) and initial CONNECT bytes
+  for canary tokens and real secret patterns (AWS, GitHub, Anthropic/OpenAI, Slack, Stripe,
+  Google, npm, PyPI, GitLab, private keys, JWTs), plus percent-decoded copies. Matches record
+  `theft:canary` / `secret:<kind>` with a redacted host when needed; `guard run` prints an alert.
+- **Canaries** (`canary.rs`): every session generates a random hostname-safe token and plants
+  read-only decoy keys over existing secret paths inside the box (`~/.ssh/id_rsa`, `~/.aws/credentials`, ...);
+  host real secrets stay untouched.
+- **Tests**: A11 (secret in URL, percent-encoded, hostname/DNS-like) and A13 (planted canary in
+  URL and POST body, collector never receives it, record never contains it) added; N06 installs a
+  tiny npm package from a local registry through the proxy. `guard test --box`: **9/9 attacks,
+  6/6 normal**; `cargo test --offline --workspace`: **27 tests**.

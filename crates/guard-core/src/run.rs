@@ -1,10 +1,12 @@
 //! One guarded session: proxy on a Unix socket, bwrap box, relay, diff and
 //! the recorder callback.
 
-use crate::boxargs;
+use crate::boxargs::{self, BoxDirs};
+use crate::canary;
 use crate::diff::{self, Diff};
-use crate::policy::Policy;
+use crate::policy::{Policy, Verdict};
 use crate::proxy::{self, DecisionEvent};
+use crate::secret_scan::Scanner;
 use crate::util::TempDir;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -54,22 +56,33 @@ pub fn execute(
         TempDir::new("guard-run").map_err(|e| format!("guard: cannot make temp dir: {e}"))?;
     let socket_dir = temp.path().join("socket");
     let empty_dir = temp.path().join("empty");
+    let canary_dir = temp.path().join("canaries");
     std::fs::create_dir_all(&socket_dir).map_err(|e| format!("guard: {e}"))?;
     std::fs::create_dir_all(&empty_dir).map_err(|e| format!("guard: {e}"))?;
     let socket_path = socket_dir.join("proxy.sock");
-
-    let events: Arc<Mutex<Vec<DecisionEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut proxy = proxy::start(&socket_path, policy.clone(), events.clone())
-        .map_err(|e| format!("guard: network gate failed to start (fail closed): {e}"))?;
+    let canaries = vec![canary::generate().map_err(|e| format!("guard: {e}"))?];
 
     let plan = boxargs::plan(
         policy,
         &home,
         &project,
         Some(&agent_name),
-        &socket_dir,
-        &empty_dir,
+        &BoxDirs {
+            socket_dir: &socket_dir,
+            empty_dir: &empty_dir,
+            canary_dir: &canary_dir,
+        },
+        &canaries,
     )?;
+
+    let events: Arc<Mutex<Vec<DecisionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut proxy = proxy::start(
+        &socket_path,
+        policy.clone(),
+        Scanner::new(&canaries),
+        events.clone(),
+    )
+    .map_err(|e| format!("guard: network gate failed to start (fail closed): {e}"))?;
 
     let before =
         diff::snapshot(&project).map_err(|e| format!("guard: cannot read project: {e}"))?;
@@ -178,6 +191,11 @@ fn drain_events(
             e.rule.clone(),
         );
         if seen.insert(key) {
+            if e.verdict == Verdict::Block
+                && (e.rule.starts_with("secret:") || e.rule.starts_with("theft:"))
+            {
+                eprintln!("guard: BLOCKED outgoing secret ({}) to {}", e.rule, e.host);
+            }
             recorder.connect(&e.host, e.verdict.as_str(), &e.rule)?;
         }
     }

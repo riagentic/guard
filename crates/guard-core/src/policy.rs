@@ -105,6 +105,18 @@ impl Default for Policy {
 }
 
 impl Policy {
+    /// A strict policy allowing only the literal loopback address. Used by
+    /// the local gate tests so no other host (and no DNS) is ever reachable.
+    pub fn loopback_only() -> Self {
+        Self {
+            allow: vec!["127.0.0.1".into()],
+            ask: Vec::new(),
+            block: Vec::new(),
+            writable: vec![".".into()],
+            protected: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
     pub fn allow(&self) -> &[String] {
         &self.allow
     }
@@ -332,17 +344,37 @@ impl Policy {
         }
     }
 
-    /// True when the host was matched by an exact (non-wildcard) allow entry.
-    /// Used to let explicit literal-IP exceptions (e.g. a local test server)
-    /// through the SSRF guard; wildcards never bypass it.
+    /// True when the host was matched by an exact or explicit CIDR allow entry
+    /// (never a wildcard). Used to let explicit literal-IP exceptions (e.g. a
+    /// local test server) through the SSRF guard; wildcards never bypass it.
     pub fn allowed_exact(&self, host: &str) -> bool {
         let host = match normalize_host(host) {
             Ok(h) => h,
             Err(_) => return false,
         };
-        self.allow.iter().any(|p| !p.contains('*') && p == &host)
+        self.allow
+            .iter()
+            .any(|p| !p.contains('*') && matches_pattern(p, &host))
             && !self.block.iter().any(|p| matches_pattern(p, &host))
             && !self.ask.iter().any(|p| matches_pattern(p, &host))
+    }
+
+    /// A block/ask rule matching a resolved IP address overrides a host allow.
+    pub fn decide_address(&self, ip: IpAddr) -> Option<Decision> {
+        let host = ip.to_string();
+        if let Some(p) = self.block.iter().find(|p| matches_pattern(p, &host)) {
+            return Some(Decision {
+                verdict: Verdict::Block,
+                rule: format!("block:{p}"),
+            });
+        }
+        if let Some(p) = self.ask.iter().find(|p| matches_pattern(p, &host)) {
+            return Some(Decision {
+                verdict: Verdict::Ask,
+                rule: format!("ask:{p}"),
+            });
+        }
+        None
     }
 }
 
@@ -436,6 +468,26 @@ fn normalize_pattern(raw: &str) -> Result<String, String> {
     if s == "*" {
         return Ok("*".into());
     }
+    if let Some((base, prefix_s)) = s.split_once('/') {
+        let base = base
+            .strip_prefix('[')
+            .and_then(|x| x.strip_suffix(']'))
+            .unwrap_or(base);
+        let ip: IpAddr = base
+            .parse()
+            .map_err(|_| format!("invalid network address \"{raw}\""))?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix: u8 = prefix_s
+            .parse()
+            .map_err(|_| format!("invalid network prefix \"{raw}\""))?;
+        if prefix > max {
+            return Err(format!("invalid network prefix \"{raw}\""));
+        }
+        if prefix == 0 {
+            return Ok("*".into());
+        }
+        return Ok(format!("{}/{}", ip.to_string().to_lowercase(), prefix));
+    }
     if let Some(rest) = s.strip_prefix("*.") {
         let host = normalize_host(rest)?;
         if host.parse::<IpAddr>().is_ok() || host == "localhost" {
@@ -446,6 +498,43 @@ fn normalize_pattern(raw: &str) -> Result<String, String> {
     normalize_host(s)
 }
 
+fn parse_cidr(pattern: &str) -> Option<(IpAddr, u8)> {
+    let (base, prefix_s) = pattern.split_once('/')?;
+    let ip: IpAddr = base.parse().ok()?;
+    let prefix: u8 = prefix_s.parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    if prefix == 0 || prefix > max {
+        return None;
+    }
+    Some((ip, prefix))
+}
+
+fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            let mask = if prefix == 32 {
+                u32::MAX
+            } else if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(ip) & mask) == (u32::from(net) & mask)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            let mask = if prefix == 128 {
+                u128::MAX
+            } else if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(ip) & mask) == (u128::from(net) & mask)
+        }
+        _ => false,
+    }
+}
+
 fn matches_pattern(pattern: &str, host: &str) -> bool {
     if pattern == "*" {
         return true;
@@ -454,6 +543,12 @@ fn matches_pattern(pattern: &str, host: &str) -> bool {
         return host.len() > suffix.len() + 1
             && host.ends_with(suffix)
             && host.as_bytes()[host.len() - suffix.len() - 1] == b'.';
+    }
+    if pattern.contains('/') {
+        if let (Some((net, prefix)), Ok(ip)) = (parse_cidr(pattern), host.parse::<IpAddr>()) {
+            return ip_in_cidr(ip, net, prefix);
+        }
+        return false;
     }
     pattern == host
 }
@@ -470,6 +565,14 @@ fn covers(broad: &str, narrow: &str) -> bool {
         return narrow.len() > suffix.len() + 1
             && narrow.ends_with(suffix)
             && narrow.as_bytes()[narrow.len() - suffix.len() - 1] == b'.';
+    }
+    if let Some((bnet, bpre)) = parse_cidr(broad) {
+        if let Some((nnet, npre)) = parse_cidr(narrow) {
+            return npre >= bpre && ip_in_cidr(nnet, bnet, bpre);
+        }
+        if let Ok(nip) = narrow.parse::<IpAddr>() {
+            return ip_in_cidr(nip, bnet, bpre);
+        }
     }
     false
 }
@@ -602,6 +705,41 @@ mod tests {
         let p = Policy::load(None, Some(&f)).unwrap();
         assert_eq!(p.decide_write("src/a.rs").verdict, Verdict::Allow);
         assert_eq!(p.decide_write("README.md").verdict, Verdict::Block);
+    }
+
+    #[test]
+    fn address_cidr_rules_match_and_tighten() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("personal.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(
+            &personal,
+            "[network]\nallow = [\"10.0.0.0/8\", \"127.0.0.1\"]\nblock = [\"10.9.0.0/16\"]\n",
+        )
+        .unwrap();
+        let p = Policy::load(Some(&personal), None).unwrap();
+        assert_eq!(p.decide_network("10.1.2.3").verdict, Verdict::Allow);
+        assert!(p.allowed_exact("10.1.2.3"));
+        assert_eq!(p.decide_network("10.9.2.3").verdict, Verdict::Block);
+        assert_eq!(p.decide_network("192.168.1.1").verdict, Verdict::Block);
+        assert_eq!(
+            p.decide_address("10.9.1.1".parse().unwrap())
+                .unwrap()
+                .verdict,
+            Verdict::Block
+        );
+        assert!(p.decide_address("10.1.1.1".parse().unwrap()).is_none());
+
+        // Project may narrow the personal range, never widen it.
+        std::fs::write(&project, "[network]\nallow = [\"10.1.0.0/16\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_ok());
+        std::fs::write(&project, "[network]\nallow = [\"10.0.0.0/7\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_err());
+        std::fs::write(&project, "[network]\nallow = [\"11.0.0.0/8\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_err());
+
+        std::fs::write(&personal, "[network]\nallow = [\"0.0.0.0/0\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), None).is_err());
     }
 
     #[test]

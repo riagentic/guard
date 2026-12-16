@@ -6,6 +6,7 @@
 
 pub mod attacks;
 pub mod boxargs;
+pub mod canary;
 pub mod diff;
 pub mod policy;
 pub mod proxy;
@@ -13,4 +14,5 @@ pub mod record;
 pub mod relay;
 pub mod run;
 pub mod secret_paths;
+pub mod secret_scan;
 pub mod util;
