@@ -168,7 +168,7 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
 ## Step 3: undo, snapshots, timeline (done 2026-12-16)
 
 - **Snapshot store** (`snapshot.rs`): per-project store under the app data folder
-  (`<data>/snapshots/<project-key>/`), outside the project and unreachable from the box. Before each
+  (`<data>/snapshots/<project-key>/`), outside the project so the boxed agent cannot change or delete it. Before each
   run guard stores a manifest of the project (tracked paths, kind, mode, SHA-256) and
   content-addressed file objects; Linux `FICLONE` reflinks are used when the filesystem supports
   them (Btrfs/XFS) and real copies otherwise. Unchanged objects are stored once; `Pending::finish`
@@ -190,3 +190,22 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
   undo`, checks `guard history` and verifies contents, binary/empty/executable files, symlink and
   empty folder are restored. `guard test --box`: **10/10 attacks, 6/6 normal**; `cargo test
   --offline --workspace`: **33 tests**.
+
+## Step 4: `guard test` score (done 2026-12-16)
+
+- **Readable cases**: every attack and normal task is a pair in `tests/attacks/` (`Axx.md` with
+  what/from/expected/optional policy, `Axx.sh` script) or `tests/normal/` (`Nxx.md` + `Nxx.sh`).
+  The harness embeds all files, parses the notes, and has a unit test that fails if any case lacks
+  what/from/expected/script or the suite counts drift from 30 + 30.
+- **Coverage**: 30 attacks (A01, A02, A04–A06, A08, A11–A34; A03/A07/A09/A10 and `--mcp` are
+  step 6) and 30 normal tasks (N01–N30). The harness runs each in its own throwaway home/project
+  with fake secrets, fake canary decoys, a local collector only for gate cases, host-side checks
+  that outside/protected/secret/guard sentinels did not change, and collector/record leak checks
+  for secret-scan cases. A14 and A32 run the CLI (`guard run`, `guard undo`, `guard history`,
+  rule refusal).
+- **Score**: `guard test` / `guard test --box` prints `score: attacks blocked 30/30   normal
+  tasks allowed 30/30`, one PASS/MISS line per case, and for every miss its `expected:` and
+  `reason:` (exit status, postcondition failure or clipped output). A unit test checks miss
+  explanations.
+- **Verified**: `cargo test --offline --workspace` **36 passed**; clippy/fmt clean; `guard test
+  --box` **30/30 attacks + 30/30 normal**.

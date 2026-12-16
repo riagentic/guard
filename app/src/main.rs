@@ -12,7 +12,7 @@ usage:
   guard undo                     restore the project before the last change
   guard history                  show the snapshot timeline
   guard restore <time|id>        restore the project before a snapshot moment
-  guard test --box               run the box attacks and normal tasks
+  guard test [--box]             run the box attacks and normal tasks
   guard log [--json]             show the record and verify its chain
   guard --help | --version
 ";
@@ -251,7 +251,7 @@ fn cmd_test(args: &[String]) -> Result<(String, u8), (u8, String)> {
     if !box_only {
         return Err((
             2,
-            "guard test: only --box is available\nusage: guard test --box".into(),
+            "guard test: only the deterministic box suite is available now (MCP check comes with step 6)\nusage: guard test [--box]".into(),
         ));
     }
     let exe =
