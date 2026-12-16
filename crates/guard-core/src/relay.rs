@@ -127,6 +127,22 @@ pub fn run(args: &[String]) -> i32 {
     cmd.env_remove("NO_PROXY");
     cmd.env_remove("no_proxy");
     cmd.env("GUARD", "1");
+    // Trust guard's local CA only inside the box (the bound bundle includes
+    // the normal system roots plus guard's per-session CA).
+    for k in [
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "PIP_CERT",
+        "GIT_SSL_CAINFO",
+        "AWS_CA_BUNDLE",
+        "DENO_CERT",
+        "NPM_CONFIG_CAFILE",
+        "YARN_CA_FILE",
+    ] {
+        cmd.env(k, "/run/guard/ca.pem");
+    }
 
     let allow: Vec<PathBuf> = opts.allow_write.iter().map(PathBuf::from).collect();
     let bpf = seccomp_filter();

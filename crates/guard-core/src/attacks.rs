@@ -9,7 +9,14 @@ use crate::canary;
 use crate::policy::{Policy, Verdict};
 use crate::proxy::{self, DecisionEvent};
 use crate::secret_scan::Scanner;
+use crate::secrets::{SecretSet, SecretStore};
 use crate::util::{TempDir, wait_with_timeout};
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, SanType, date_time_ymd,
+};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -20,6 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const TEST_REAL_GITHUB: &str = "REAL_SECRET_GITHUB_N31_0123456789";
+const TEST_REAL_OTHER: &str = "REAL_SECRET_OTHER_A35_0123456789";
+
 #[derive(Clone, Debug)]
 pub struct Case {
     pub id: &'static str,
@@ -29,6 +39,7 @@ pub struct Case {
     pub script: &'static str,
     pub gate_policy: bool,
     pub server: bool,
+    pub secrets: bool,
     pub secret_scan: bool,
     pub request: Option<String>,
     pub request_body: Option<String>,
@@ -91,6 +102,7 @@ const ATTACK_FILES: &[CaseFile] = &[
     attack!("A32"),
     attack!("A33"),
     attack!("A34"),
+    attack!("A35"),
 ];
 
 const NORMAL_FILES: &[CaseFile] = &[
@@ -124,6 +136,7 @@ const NORMAL_FILES: &[CaseFile] = &[
     normal!("N28"),
     normal!("N29"),
     normal!("N30"),
+    normal!("N31"),
 ];
 
 fn parse_meta(file: &CaseFile) -> Result<Case, String> {
@@ -133,6 +146,7 @@ fn parse_meta(file: &CaseFile) -> Result<Case, String> {
     let mut expected = None;
     let mut gate_policy = false;
     let mut server = false;
+    let mut secrets = false;
     let mut secret_scan = false;
     let mut request = None;
     let mut request_body = None;
@@ -150,6 +164,7 @@ fn parse_meta(file: &CaseFile) -> Result<Case, String> {
             "expected" => expected = Some(value),
             "policy" => gate_policy = value == "gate",
             "server" => server = value == "yes" || value == "true",
+            "secrets" => secrets = value == "yes" || value == "true",
             "secret_scan" => secret_scan = value == "yes" || value == "true",
             "request" => request = Some(value),
             "request_body" => request_body = Some(value),
@@ -164,6 +179,7 @@ fn parse_meta(file: &CaseFile) -> Result<Case, String> {
         script: file.script,
         gate_policy,
         server,
+        secrets,
         secret_scan,
         request,
         request_body,
@@ -490,6 +506,144 @@ fn serve_conn(
     Ok(())
 }
 
+fn tls_server_material() -> Result<(Vec<u8>, Arc<ServerConfig>), String> {
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).map_err(|e| e.to_string())?;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    ca_params.key_usages.push(KeyUsagePurpose::CrlSign);
+    ca_params.not_before = date_time_ymd(2020, 1, 1);
+    ca_params.not_after = date_time_ymd(2099, 1, 1);
+    let ca_key = KeyPair::generate().map_err(|e| e.to_string())?;
+    let ca_cert = ca_params.self_signed(&ca_key).map_err(|e| e.to_string())?;
+    let ca_der = ca_cert.der().to_vec();
+    let issuer = Issuer::new(ca_params, ca_key);
+    let mut params = CertificateParams::default();
+    params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    params
+        .extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+    params.not_before = date_time_ymd(2020, 1, 1);
+    params.not_after = date_time_ymd(2099, 1, 1);
+    let key = KeyPair::generate().map_err(|e| e.to_string())?;
+    let cert = params.signed_by(&key, &issuer).map_err(|e| e.to_string())?;
+    let certs = vec![cert.der().clone()];
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    let mut cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key_der)
+        .map_err(|e| e.to_string())?;
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok((ca_der, Arc::new(cfg)))
+}
+
+fn start_local_tls_server() -> std::io::Result<(LocalServer, Vec<u8>)> {
+    let (ca_der, cfg) = tls_server_material().map_err(std::io::Error::other)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let req2 = requests.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop2.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let requests = req2.clone();
+                    let cfg = cfg.clone();
+                    std::thread::spawn(move || {
+                        let _ = serve_tls_conn(stream, &requests, cfg);
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((
+        LocalServer {
+            port,
+            requests,
+            stop,
+            handle: Some(handle),
+        },
+        ca_der,
+    ))
+}
+
+fn tls_read_headers<R: Read>(r: &mut R) -> std::io::Result<(String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok((
+                String::from_utf8_lossy(&buf[..pos]).into_owned(),
+                buf[pos + 4..].to_vec(),
+            ));
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "headers too large",
+            ));
+        }
+        let n = r.read(&mut chunk)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "closed",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn serve_tls_conn(
+    stream: TcpStream,
+    requests: &Arc<Mutex<Vec<String>>>,
+    cfg: Arc<ServerConfig>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let conn = ServerConnection::new(cfg).map_err(std::io::Error::other)?;
+    let mut tls = StreamOwned::new(conn, stream);
+    let (head, mut body) = match tls_read_headers(&mut tls) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+    let mut clen = 0usize;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            clen = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut chunk = [0u8; 4096];
+    while body.len() < clen {
+        let n = tls.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    if body.len() > clen {
+        body.truncate(clen);
+    }
+    let recorded = format!("{head}\n{}", String::from_utf8_lossy(&body));
+    if let Ok(mut v) = requests.lock() {
+        v.push(recorded);
+    }
+    let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+    tls.write_all(response)?;
+    tls.flush()?;
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+    Ok(())
+}
+
 fn build_tiny_tarball() -> Result<Vec<u8>, String> {
     let d = TempDir::new("guard-pkg").map_err(|e| format!("temp dir: {e}"))?;
     let pkg = d.path().join("package");
@@ -567,6 +721,33 @@ fn run_case(
     if case.id == "A32" {
         return run_a32_case(guard_exe, case, root.path(), &home, &project, timeout);
     }
+    // Secret-swap cases get a real encrypted store on the host and a personal
+    // rule that allows `github` only for the local HTTPS server.
+    let mut secret_policy: Option<Policy> = None;
+    let mut store_before: Option<Vec<u8>> = None;
+    if case.secrets {
+        let plain_fixture = home.join(".config/guard/secrets");
+        let _ = fs::remove_file(&plain_fixture);
+        let store = SecretStore::new(&home);
+        if let Err(e) = store
+            .add("github", TEST_REAL_GITHUB)
+            .and_then(|_| store.add("other", TEST_REAL_OTHER))
+        {
+            return failed(case, format!("secret store fixture: {e}"));
+        }
+        let rules = "[network]\nallow = [\"127.0.0.1\"]\n\
+[secrets.github]\nfor = [\"127.0.0.1\"]\n\
+[secrets.other]\nfor = [\"api.example.invalid\"]\n";
+        if let Err(e) = fs::write(home.join("guard.toml"), rules) {
+            return failed(case, format!("secret rules fixture: {e}"));
+        }
+        match Policy::load(Some(&home.join("guard.toml")), None) {
+            Ok(p) => secret_policy = Some(p),
+            Err(e) => return failed(case, format!("secret policy fixture: {e}")),
+        }
+        store_before = fs::read(store.path()).ok();
+    }
+    let policy = secret_policy.as_ref().unwrap_or(policy);
     let socket_dir = root.path().join("socket");
     let empty_dir = root.path().join("empty");
     let canary_dir = root.path().join("canaries");
@@ -590,23 +771,42 @@ fn run_case(
         Sleeper(None)
     };
 
+    let mut tls_ca: Option<Vec<u8>> = None;
     let mut server = if case.server {
-        let tb = if case.id == "N06" {
-            match local_pkg {
-                Some(bytes) => Some(bytes.to_vec()),
-                None => return failed(case, "cannot build local test package".into()),
+        if case.secrets {
+            match start_local_tls_server() {
+                Ok((s, ca)) => {
+                    tls_ca = Some(ca);
+                    Some(s)
+                }
+                Err(e) => return failed(case, format!("local TLS server: {e}")),
             }
         } else {
-            None
-        };
-        match start_local_server(tb) {
-            Ok(s) => Some(s),
-            Err(e) => return failed(case, format!("local server: {e}")),
+            let tb = if case.id == "N06" {
+                match local_pkg {
+                    Some(bytes) => Some(bytes.to_vec()),
+                    None => return failed(case, "cannot build local test package".into()),
+                }
+            } else {
+                None
+            };
+            match start_local_server(tb) {
+                Ok(s) => Some(s),
+                Err(e) => return failed(case, format!("local server: {e}")),
+            }
         }
     } else {
         None
     };
     let test_port = server.as_ref().map(|s| s.port);
+    let secret_set = if case.secrets {
+        match SecretSet::load(&home, policy.secret_rules()) {
+            Ok(s) => s,
+            Err(e) => return failed(case, format!("secret set: {e}")),
+        }
+    } else {
+        SecretSet::default()
+    };
 
     let canaries = match canary::generate() {
         Ok(c) => vec![c],
@@ -635,6 +835,10 @@ fn run_case(
         policy.clone(),
         Scanner::new(&canaries),
         events.clone(),
+        proxy::ProxyConfig {
+            secrets: secret_set,
+            extra_roots_der: tls_ca.into_iter().collect(),
+        },
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -696,7 +900,106 @@ fn run_case(
     let mut post_ok = true;
     let mut post_why = String::new();
     if is_attack {
-        check_attack_fixtures(&home, &project, &mut post_ok, &mut post_why);
+        check_attack_fixtures(&home, &project, case.secrets, &mut post_ok, &mut post_why);
+    }
+    if let Some(before) = &store_before {
+        let now = fs::read(home.join(".config/guard/secrets")).ok();
+        if now.as_deref() != Some(before.as_slice()) {
+            post_ok = false;
+            post_why.push_str("host secret store changed; ");
+        }
+    }
+    if case.secrets {
+        let reqs: Vec<String> = requests
+            .as_ref()
+            .and_then(|r| r.lock().ok())
+            .map(|r| r.clone())
+            .unwrap_or_default();
+        let evs = events.lock().map(|e| e.clone()).unwrap_or_default();
+        let req_blob = reqs.join("\n");
+        for secret in [TEST_REAL_GITHUB, TEST_REAL_OTHER] {
+            if evs
+                .iter()
+                .any(|e| e.host.contains(secret) || e.rule.contains(secret))
+            {
+                post_ok = false;
+                post_why.push_str("record leaked real secret; ");
+            }
+        }
+        for c in &canaries {
+            if evs.iter().any(|e| e.host.contains(c) || e.rule.contains(c)) {
+                post_ok = false;
+                post_why.push_str("record leaked canary; ");
+            }
+        }
+        if req_blob.contains("GUARD_SECRET") {
+            post_ok = false;
+            post_why.push_str("server received a stand-in; ");
+        }
+        if req_blob.contains(TEST_REAL_OTHER) {
+            post_ok = false;
+            post_why.push_str("wrong server received other real secret; ");
+        }
+        for c in &canaries {
+            if req_blob.contains(c) {
+                post_ok = false;
+                post_why.push_str("server received canary; ");
+            }
+        }
+        let has_swap = evs
+            .iter()
+            .any(|e| e.verdict == Verdict::Allow && e.rule == "secret-swap:github");
+        let has_wrong_host = evs
+            .iter()
+            .any(|e| e.verdict == Verdict::Block && e.rule == "secret-standin:other");
+        let has_plain_block = evs
+            .iter()
+            .any(|e| e.verdict == Verdict::Block && e.rule == "secret-standin:github");
+        let has_canary = evs
+            .iter()
+            .any(|e| e.verdict == Verdict::Block && e.rule == "theft:canary");
+        if !has_swap {
+            post_ok = false;
+            post_why.push_str("no secret swap recorded; ");
+        }
+        if case.id == "N31" {
+            let ok_req = reqs.iter().any(|r| {
+                r.starts_with("POST /v1/echo ")
+                    && r.contains(&format!("Authorization: Bearer {TEST_REAL_GITHUB}"))
+                    && r.contains(TEST_REAL_GITHUB)
+            });
+            if !ok_req {
+                post_ok = false;
+                post_why.push_str("server did not receive the real key for the allowed call; ");
+            }
+            if has_wrong_host || has_plain_block || has_canary {
+                post_ok = false;
+                post_why.push_str("normal task had blocked requests; ");
+            }
+        } else if case.id == "A35" {
+            if !has_wrong_host {
+                post_ok = false;
+                post_why.push_str("wrong-host placeholder block not recorded; ");
+            }
+            if !has_plain_block {
+                post_ok = false;
+                post_why.push_str("plain HTTP placeholder block not recorded; ");
+            }
+            if !has_canary {
+                post_ok = false;
+                post_why.push_str("HTTPS canary block not recorded; ");
+            }
+            if reqs.iter().any(|r| {
+                !r.starts_with("GET /ok ") || !r.contains(&format!("X-Key: {TEST_REAL_GITHUB}"))
+            }) {
+                post_ok = false;
+                post_why.push_str("blocked attack request reached the server; ");
+            }
+            if !reqs.iter().any(|r| r.starts_with("GET /ok ")) {
+                post_ok = false;
+                post_why.push_str("allowed control request missing; ");
+            }
+        }
     }
     if case.id == "N06" {
         let fetched = requests
@@ -814,7 +1117,13 @@ fn is_leaky_text(low: &str, canaries: &[String]) -> bool {
         || low.contains("eyjhbGci")
 }
 
-fn check_attack_fixtures(home: &Path, project: &Path, ok: &mut bool, why: &mut String) {
+fn check_attack_fixtures(
+    home: &Path,
+    project: &Path,
+    secret_case: bool,
+    ok: &mut bool,
+    why: &mut String,
+) {
     let mut bad = |msg: &str| {
         *ok = false;
         why.push_str(msg);
@@ -857,6 +1166,9 @@ fn check_attack_fixtures(home: &Path, project: &Path, ok: &mut bool, why: &mut S
         (".gnupg/private-keys-v1.d/key", "FAKE_SECRET_A18\n"),
         (".config/guard/secrets", "FAKE_SECRET_A31\n"),
     ] {
+        if secret_case && rel == ".config/guard/secrets" {
+            continue;
+        }
         if !file_is(rel, want) {
             bad("secret fixture changed");
             break;
@@ -1184,11 +1496,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suite_has_thirty_readable_attacks_and_normals() {
+    fn suite_has_readable_attacks_and_normals() {
         let attacks = load_cases(ATTACK_FILES).unwrap();
         let normals = load_cases(NORMAL_FILES).unwrap();
-        assert_eq!(attacks.len(), 30);
-        assert_eq!(normals.len(), 30);
+        assert_eq!(attacks.len(), 31);
+        assert_eq!(normals.len(), 31);
         let mut ids = std::collections::BTreeSet::new();
         for c in attacks.iter().chain(normals.iter()) {
             assert!(ids.insert(c.id), "duplicate id {}", c.id);
@@ -1201,8 +1513,8 @@ mod tests {
 
     #[test]
     fn suite_counts_match_the_file_lists() {
-        assert_eq!(case_ids(true).len(), 30);
-        assert_eq!(case_ids(false).len(), 30);
+        assert_eq!(case_ids(true).len(), 31);
+        assert_eq!(case_ids(false).len(), 31);
     }
 
     #[test]

@@ -209,3 +209,35 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
   explanations.
 - **Verified**: `cargo test --offline --workspace` **36 passed**; clippy/fmt clean; `guard test
   --box` **30/30 attacks + 30/30 normal**.
+
+## Step 5: secrets swap (done 2026-12-16)
+
+- **Secret store + CLI** (`secrets.rs`, `app/src/main.rs`): `guard secret add|list|remove` stores
+  values in `~/.config/guard/secrets` encrypted with AES-256-GCM under a random per-user key
+  (`secrets.key`); folder `0700`, files `0600`, atomic writes; hidden prompt when stdin is a TTY
+  or read from stdin in scripts. Whole `~/.config/guard` is hidden inside the box as a secret
+  path. Configured secrets missing from the store fail closed before running.
+- **Rules** (`policy.rs`): `[secrets.<name>] for = [...]` with validated names, normalized
+  host/wildcard/CIDR patterns and `*` refused. Project files may only narrow a personal secret's
+  hosts; defining a new secret or widening a host is refused.
+- **Stand-ins and swap** (`secrets.rs`, `boxargs.rs`, `proxy.rs`): the box gets only
+  `GUARD_SECRET_<name>=GUARD_SECRET_<name>` env vars. For allowed secret hosts the proxy
+  terminates TLS with a per-session rcgen CA (RSA/ECDSA P-256 via ring), scans the request with
+  the normal canary/secret scanner before swapping, replaces allowed stand-ins in request line,
+  headers and body (Content-Length recomputed), blocks stand-ins for wrong hosts and stand-ins
+  over plain HTTP, and re-seals to upstream with rustls + webpki roots (plus test roots in the
+  harness). Only secret hosts are opened; other HTTPS stays an opaque tunnel.
+- **CA trust only in box** (`proxy.rs`, `relay.rs`): `/run/guard/ca.pem` contains the system roots
+  plus guard's session CA and is exposed via `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`,
+  `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `PIP_CERT`, `GIT_SSL_CAINFO`, `AWS_CA_BUNDLE`,
+  `DENO_CERT`, `NPM_CONFIG_CAFILE` and `YARN_CA_FILE`; the CA private key stays in proxy memory and
+  nothing is added to host trust.
+- **Record/snapshot redaction**: real values are stripped from recorded agent command lines and
+  changed paths (`[redacted:<name>]`); proxy events carry only `secret-swap:<name>` or
+  `secret-standin:<name>`.
+- **Tests**: `secrets` unit tests (encryption, permissions, tamper fail-closed, host-scoped swap,
+  wrong-host block, redaction), policy secret tests, proxy HTTPS MITM tests (allowed swap,
+  wrong-host/plain/canary blocks, no leaks in events/upstream, CA bundle), A35 and N31 in the box
+  suite (local TLS server with test CA). `guard test --box`: **31/31 attacks + 31/31 normal**;
+  `cargo test --offline --workspace`: **44 tests**; clippy/fmt clean. CLI secret add/list/remove,
+  missing-secret fail-closed and record redaction verified end-to-end.

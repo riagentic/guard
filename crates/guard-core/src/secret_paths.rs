@@ -39,7 +39,7 @@ pub const SECRET_PATHS: &[&str] = &[
     ".thunderbird",
     ".local/share/1Password",
     ".local/share/keepassxc",
-    ".config/guard/secrets",
+    ".config/guard",
 ];
 
 /// The existing secret paths under `home`, in list order.

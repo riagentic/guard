@@ -1,4 +1,4 @@
-//! guard: `guard run -- <agent>`, `guard undo`, `guard history`, `guard restore`, `guard log [--json]`, `guard test --box`.
+//! guard: `guard run -- <agent>`, `guard undo`, `guard history`, `guard restore`, `guard secret ...`, `guard log [--json]`, `guard test [--box]`.
 
 use aio::Door;
 use guard_core::attacks;
@@ -12,6 +12,9 @@ usage:
   guard undo                     restore the project before the last change
   guard history                  show the snapshot timeline
   guard restore <time|id>        restore the project before a snapshot moment
+  guard secret add <name>        store a secret (read from stdin, encrypted)
+  guard secret list              list secret names
+  guard secret remove <name>     forget a stored secret
   guard test [--box]             run the box attacks and normal tasks
   guard log [--json]             show the record and verify its chain
   guard --help | --version
@@ -102,6 +105,7 @@ fn cli(
         Some("undo") => cmd_undo(cfg, dirs, &args[1..]),
         Some("history") => cmd_history(dirs, &args[1..]),
         Some("restore") => cmd_restore(cfg, dirs, &args[1..]),
+        Some("secret") => cmd_secret(&args[1..]),
         Some("log") => cmd_log(cfg, dirs, &args[1..]),
         Some("test") => cmd_test(&args[1..]),
         Some("--help") | Some("-h") | Some("help") | None => Ok((USAGE.trim_end().into(), 0)),
@@ -225,6 +229,135 @@ fn cmd_history(dirs: &aio::paths::AppDirs, args: &[String]) -> Result<(String, u
     let root = dirs.data.join("snapshots");
     let text = guard_core::snapshot::history(&root, &project).map_err(|e| (1, e))?;
     Ok((text, 0))
+}
+
+fn cmd_secret(args: &[String]) -> Result<(String, u8), (u8, String)> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| (1, "guard: HOME is not set (fail closed)".into()))?;
+    let store = guard_core::secrets::SecretStore::new(&home);
+    match args.first().map(String::as_str) {
+        Some("add") => {
+            let [_, name] = args else {
+                return Err((
+                    2,
+                    "guard secret add: one secret name is required\nusage: guard secret add <name>"
+                        .into(),
+                ));
+            };
+            if !guard_core::secrets::valid_name(name) {
+                return Err((
+                    2,
+                    "guard secret add: name must be 1-64 letters, digits or underscores".into(),
+                ));
+            }
+            let value = read_secret_value(name)?;
+            store
+                .add(name, &value)
+                .map_err(|e| (1, format!("guard secret add: {e}")))?;
+            Ok((
+                format!(
+                    "stored secret {name} (encrypted at {})\nuse it inside the box as GUARD_SECRET_{name}; list its servers in [secrets.{name}] for = [...] in guard.toml",
+                    store.path().display()
+                ),
+                0,
+            ))
+        }
+        Some("list") => {
+            if args.len() != 1 {
+                return Err((2, "guard secret list: no extra arguments".into()));
+            }
+            let names = store
+                .names()
+                .map_err(|e| (1, format!("guard secret list: {e}")))?;
+            if names.is_empty() {
+                Ok(("no secrets stored".into(), 0))
+            } else {
+                Ok((names.join("\n"), 0))
+            }
+        }
+        Some("remove") => {
+            let [_, name] = args else {
+                return Err((
+                    2,
+                    "guard secret remove: one secret name is required\nusage: guard secret remove <name>".into(),
+                ));
+            };
+            let existed = store
+                .remove(name)
+                .map_err(|e| (1, format!("guard secret remove: {e}")))?;
+            if existed {
+                Ok((format!("removed secret {name}"), 0))
+            } else {
+                Err((1, format!("guard secret remove: no secret named {name}")))
+            }
+        }
+        _ => Err((
+            2,
+            "usage: guard secret add <name> | list | remove <name>".into(),
+        )),
+    }
+}
+
+fn read_secret_value(name: &str) -> Result<String, (u8, String)> {
+    use std::io::{IsTerminal, Read, Write};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!("guard: enter secret for {name} (input hidden): ");
+        let _ = std::io::stderr().flush();
+        let restore = EchoOff::disable();
+        let mut line = String::new();
+        let res = stdin.read_line(&mut line);
+        drop(restore);
+        eprintln!();
+        res.map_err(|e| (1, format!("guard secret add: cannot read secret: {e}")))?;
+        let value = line.trim_end_matches(['\n', '\r']).to_string();
+        if value.is_empty() {
+            return Err((1, "guard secret add: empty secret".into()));
+        }
+        Ok(value)
+    } else {
+        let mut value = String::new();
+        stdin
+            .lock()
+            .read_to_string(&mut value)
+            .map_err(|e| (1, format!("guard secret add: cannot read secret: {e}")))?;
+        let value = value.trim_end_matches(['\n', '\r']).to_string();
+        if value.is_empty() {
+            return Err((1, "guard secret add: empty secret".into()));
+        }
+        Ok(value)
+    }
+}
+
+/// Restores terminal echo when dropped.
+struct EchoOff {
+    original: libc::termios,
+}
+
+impl EchoOff {
+    fn disable() -> Option<Self> {
+        unsafe {
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut term) != 0 {
+                return None;
+            }
+            let original = term;
+            term.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(0, libc::TCSANOW, &term) != 0 {
+                return None;
+            }
+            Some(Self { original })
+        }
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::tcsetattr(0, libc::TCSANOW, &self.original);
+        }
+    }
 }
 
 fn cmd_log(

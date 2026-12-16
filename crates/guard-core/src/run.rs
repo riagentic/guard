@@ -5,7 +5,7 @@ use crate::boxargs::{self, BoxDirs};
 use crate::canary;
 use crate::diff::{self, Diff};
 use crate::policy::{Policy, Verdict};
-use crate::proxy::{self, DecisionEvent};
+use crate::proxy::{self, DecisionEvent, ProxyConfig};
 use crate::secret_scan::Scanner;
 use crate::snapshot;
 use crate::util::TempDir;
@@ -53,6 +53,12 @@ pub fn execute(
         .and_then(|s| s.to_str())
         .unwrap_or(&opts.agent[0])
         .to_string();
+
+    let secrets = match crate::secrets::SecretSet::load(&home, policy.secret_rules()) {
+        Ok(s) => s,
+        Err(e) => return Err(format!("guard: secrets (fail closed): {e}")),
+    };
+    let recorded_agent = secrets.redact(&opts.agent.join(" "));
 
     crate::util::ignore_sigint();
 
@@ -111,6 +117,10 @@ pub fn execute(
         policy.clone(),
         Scanner::new(&canaries),
         events.clone(),
+        ProxyConfig {
+            secrets: secrets.clone(),
+            extra_roots_der: Vec::new(),
+        },
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -139,7 +149,7 @@ pub fn execute(
     command.extend(opts.agent.iter().cloned());
     let argv = boxargs::argv(&plan, &command);
 
-    if let Err(e) = recorder.start(&opts.agent.join(" "), &project.to_string_lossy()) {
+    if let Err(e) = recorder.start(&recorded_agent, &project.to_string_lossy()) {
         if let Some(p) = pending.take() {
             p.discard();
         }
@@ -215,13 +225,14 @@ pub fn execute(
     let mut snapshot_id = String::new();
     let mut snapshot_err: Option<String> = None;
     if let Some(p) = pending.take() {
-        match p.finish(&opts.agent.join(" "), &d) {
+        match p.finish(&recorded_agent, &d) {
             Ok(Some(id)) => snapshot_id = id,
             Ok(None) => {}
             Err(e) => snapshot_err = Some(format!("guard: cannot save snapshot: {e}")),
         }
     }
-    recorder.finish(code, &d.lines(), &snapshot_id)?;
+    let recorded_changes: Vec<String> = d.lines().iter().map(|l| secrets.redact(l)).collect();
+    recorder.finish(code, &recorded_changes, &snapshot_id)?;
 
     if let Some(e) = stop_reason {
         return Err(e);

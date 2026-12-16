@@ -13,3 +13,4 @@ guard = { path = ".." }
 guard-core = { path = "../crates/guard-core" }
 aio = { workspace = true }
 aio-shell = { workspace = true }
+libc = "0.2"

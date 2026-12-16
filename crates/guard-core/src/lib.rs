@@ -15,5 +15,6 @@ pub mod relay;
 pub mod run;
 pub mod secret_paths;
 pub mod secret_scan;
+pub mod secrets;
 pub mod snapshot;
 pub mod util;

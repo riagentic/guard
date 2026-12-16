@@ -2,14 +2,29 @@
 //!
 //! CONNECT and plain HTTP are decided by host name (or address/CIDR) using the
 //! policy. Before anything is resolved or sent, hostnames/URLs, headers, the
-//! initial CONNECT bytes and plain-HTTP bodies are scanned for canary tokens
+//! initial CONNECT bytes and request bodies are scanned for canary tokens
 //! and real secret patterns. The proxy resolves names itself and refuses
 //! loopback / private / link-local targets unless an exact literal allow entry
 //! names them (local tests only), so a hostname cannot rebind or SSRF into
 //! host services.
+//!
+//! For hosts listed in `[secrets.<name>] for = [...]`, the proxy opens TLS with
+//! a certificate from its own per-session CA (trusted only inside the box) and
+//! swaps the secret's stand-in for the real value in the request. All other
+//! HTTPS traffic stays an opaque, address-checked tunnel.
 
 use crate::policy::{Policy, Verdict, normalize_host};
 use crate::secret_scan::{Finding, Scanner};
+use crate::secrets::{SecretSet, StandinBlock};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, SanType, date_time_ymd,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
+};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -21,6 +36,14 @@ use std::time::Duration;
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
+/// Extra proxy configuration. The default has no secrets (pure CONNECT/HTTP
+/// gate); `extra_roots_der` is for deterministic local TLS tests.
+#[derive(Clone, Default)]
+pub struct ProxyConfig {
+    pub secrets: SecretSet,
+    pub extra_roots_der: Vec<Vec<u8>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionEvent {
     pub host: String,
@@ -30,6 +53,8 @@ pub struct DecisionEvent {
 
 pub struct ProxyHandle {
     pub path: PathBuf,
+    pub ca_pem: String,
+    pub ca_der: Vec<u8>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
 }
@@ -50,16 +75,149 @@ impl Drop for ProxyHandle {
     }
 }
 
+struct Ca {
+    issuer: Mutex<Issuer<'static, KeyPair>>,
+    pem: String,
+    der: Vec<u8>,
+}
+
+impl Ca {
+    fn new() -> io::Result<Self> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).map_err(io_invalid)?;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::OrganizationName, "guard");
+        dn.push(DnType::CommonName, "guard local proxy CA");
+        params.distinguished_name = dn;
+        params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+        params.key_usages.push(KeyUsagePurpose::CrlSign);
+        params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2099, 1, 1);
+        let key = KeyPair::generate().map_err(io_invalid)?;
+        let cert = params.self_signed(&key).map_err(io_invalid)?;
+        let pem = cert.pem();
+        let der = cert.der().to_vec();
+        let issuer = Issuer::new(params, key);
+        Ok(Self {
+            issuer: Mutex::new(issuer),
+            pem,
+            der,
+        })
+    }
+
+    fn leaf(
+        &self,
+        host: &str,
+    ) -> io::Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, host.to_string());
+        params.distinguished_name = dn;
+        let san = match host.parse::<IpAddr>() {
+            Ok(ip) => SanType::IpAddress(ip),
+            Err(_) => SanType::DnsName(
+                host.to_string()
+                    .try_into()
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad host name"))?,
+            ),
+        };
+        params.subject_alt_names = vec![san];
+        params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2099, 1, 1);
+        let key = KeyPair::generate().map_err(io_invalid)?;
+        let issuer = self
+            .issuer
+            .lock()
+            .map_err(|_| io::Error::other("CA lock poisoned"))?;
+        let cert = params.signed_by(&key, &issuer).map_err(io_invalid)?;
+        let cert_der = cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        Ok((vec![cert_der], key_der))
+    }
+}
+
+fn io_invalid<E: std::fmt::Display>(e: E) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+struct TlsState {
+    ca: Ca,
+    upstream: Arc<ClientConfig>,
+    secrets: SecretSet,
+}
+
+fn build_upstream(extra_roots_der: &[Vec<u8>]) -> io::Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in extra_roots_der {
+        roots
+            .add(CertificateDer::from(der.clone()))
+            .map_err(io_invalid)?;
+    }
+    let mut cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+fn write_ca_bundle(socket_path: &Path, ca_pem: &str) -> io::Result<PathBuf> {
+    let parent = socket_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no folder"))?;
+    let bundle_path = parent.join("ca.pem");
+    let mut bundle = String::new();
+    for p in [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ] {
+        if let Ok(s) = fs::read_to_string(p)
+            && !s.trim().is_empty()
+        {
+            bundle.push_str(&s);
+            if !bundle.ends_with('\n') {
+                bundle.push('\n');
+            }
+            break;
+        }
+    }
+    bundle.push_str(ca_pem);
+    if !bundle.ends_with('\n') {
+        bundle.push('\n');
+    }
+    fs::write(&bundle_path, bundle)?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(&bundle_path, fs::Permissions::from_mode(0o644));
+    Ok(bundle_path)
+}
+
 pub fn start(
     socket_path: &Path,
     policy: Policy,
     scanner: Scanner,
     events: Arc<Mutex<Vec<DecisionEvent>>>,
+    config: ProxyConfig,
 ) -> io::Result<ProxyHandle> {
     let _ = std::fs::remove_file(socket_path);
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let ca = Ca::new()?;
+    let ca_pem = ca.pem.clone();
+    let ca_der = ca.der.clone();
+    write_ca_bundle(socket_path, &ca_pem)?;
+    let upstream = build_upstream(&config.extra_roots_der)?;
+    let tls = Arc::new(TlsState {
+        ca,
+        upstream,
+        secrets: config.secrets,
+    });
     let listener = UnixListener::bind(socket_path)?;
     listener.set_nonblocking(true)?;
     use std::os::unix::fs::PermissionsExt;
@@ -74,8 +232,9 @@ pub fn start(
                     let policy = policy.clone();
                     let scanner = scanner.clone();
                     let events = events.clone();
+                    let tls = tls.clone();
                     std::thread::spawn(move || {
-                        let _ = handle_client(stream, &policy, &scanner, &events);
+                        let _ = handle_client(stream, &policy, &scanner, &events, &tls);
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -87,6 +246,8 @@ pub fn start(
     });
     Ok(ProxyHandle {
         path,
+        ca_pem,
+        ca_der,
         stop,
         accept: Some(accept),
     })
@@ -97,6 +258,7 @@ fn handle_client(
     policy: &Policy,
     scanner: &Scanner,
     events: &Arc<Mutex<Vec<DecisionEvent>>>,
+    tls: &TlsState,
 ) -> io::Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(60)))?;
     client.set_write_timeout(Some(Duration::from_secs(60)))?;
@@ -111,15 +273,15 @@ fn handle_client(
         return write_response(&mut client, 400, "Bad Request", "bad request line\n");
     };
     if method.eq_ignore_ascii_case("CONNECT") {
-        return handle_connect(client, target, &head, &rest, policy, scanner, events);
+        return handle_connect(client, target, &head, &rest, policy, scanner, events, tls);
     }
     handle_http(
-        client, method, target, &head, &rest, policy, scanner, events,
+        client, method, target, &head, &rest, policy, scanner, events, tls,
     )
 }
 
-fn reject_secret(
-    client: &mut UnixStream,
+fn reject_secret<W: Write>(
+    client: &mut W,
     events: &Arc<Mutex<Vec<DecisionEvent>>>,
     host_log: &str,
     finding: &Finding,
@@ -134,6 +296,7 @@ fn reject_secret(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connect(
     mut client: UnixStream,
     target: &str,
@@ -142,6 +305,7 @@ fn handle_connect(
     policy: &Policy,
     scanner: &Scanner,
     events: &Arc<Mutex<Vec<DecisionEvent>>>,
+    tls: &TlsState,
 ) -> io::Result<()> {
     let (host_raw, port) = match split_authority(target, 443) {
         Ok(v) => v,
@@ -202,6 +366,19 @@ fn handle_connect(
             );
         }
     };
+    if tls.secrets.covers_host(&host) {
+        return handle_connect_mitm(
+            client,
+            &host,
+            port,
+            &addrs,
+            dec.rule.clone(),
+            rest,
+            scanner,
+            events,
+            tls,
+        );
+    }
     let upstream = match connect_any(&addrs) {
         Ok(s) => s,
         Err(e) => {
@@ -223,6 +400,305 @@ fn handle_connect(
     tunnel(client, upstream)
 }
 
+/// Terminate client TLS with guard's per-session CA, inspect/rewrite one HTTP
+/// request (stand-in -> real secret for allowed hosts only), then re-seal it to
+/// the upstream server with normal certificate verification.
+#[allow(clippy::too_many_arguments)]
+fn handle_connect_mitm(
+    mut client: UnixStream,
+    host: &str,
+    port: u16,
+    addrs: &[SocketAddr],
+    allow_rule: String,
+    rest: &[u8],
+    scanner: &Scanner,
+    events: &Arc<Mutex<Vec<DecisionEvent>>>,
+    tls: &TlsState,
+) -> io::Result<()> {
+    let (certs, key) = tls.ca.leaf(host)?;
+    let mut server_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(io_invalid)?;
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let server_cfg = Arc::new(server_cfg);
+    let upstream_tcp = match connect_any(addrs) {
+        Ok(s) => s,
+        Err(e) => {
+            record(events, host.to_string(), Verdict::Allow, allow_rule);
+            return write_response(
+                &mut client,
+                502,
+                "Bad Gateway",
+                &format!("upstream {host}:{port}: {e}\n"),
+            );
+        }
+    };
+    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+    client.flush()?;
+    let server_conn =
+        ServerConnection::new(server_cfg).map_err(|e| io::Error::other(e.to_string()))?;
+    let sock = PrefixedStream::new(client, rest.to_vec());
+    let mut down = StreamOwned::new(server_conn, sock);
+    let (head, early) = read_headers(&mut down)?;
+    let mut lines = head.split("\r\n");
+    let Some(first) = lines.next() else {
+        return write_response(&mut down, 400, "Bad Request", "empty request\n");
+    };
+    let mut parts = first.split_whitespace();
+    let (Some(method), Some(target), Some(_version)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return write_response(&mut down, 400, "Bad Request", "bad request line\n");
+    };
+    if method.eq_ignore_ascii_case("CONNECT") {
+        return write_response(&mut down, 400, "Bad Request", "bad inner method\n");
+    }
+    if let Some(f) = scanner
+        .scan_text(target)
+        .or_else(|| scanner.scan_text(&head))
+        .or_else(|| scanner.scan_bytes(&early))
+    {
+        return reject_secret(&mut down, events, host, &f);
+    }
+    let header_lines: Vec<&str> = head
+        .split("\r\n")
+        .skip(1)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut expect_continue = false;
+    let mut had_content_length = false;
+    for line in &header_lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let lname = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        match lname.as_str() {
+            "content-length" => {
+                had_content_length = true;
+                content_length = match value.parse::<usize>() {
+                    Ok(n) => Some(n),
+                    Err(_) => {
+                        record(
+                            events,
+                            host.to_string(),
+                            Verdict::Block,
+                            "bad-content-length".into(),
+                        );
+                        return write_response(
+                            &mut down,
+                            400,
+                            "Bad Request",
+                            "bad content-length\n",
+                        );
+                    }
+                };
+            }
+            "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => {
+                chunked = true;
+            }
+            "expect" if value.to_ascii_lowercase().contains("100-continue") => {
+                expect_continue = true;
+            }
+            _ => {}
+        }
+    }
+    if expect_continue {
+        down.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        down.flush()?;
+    }
+    let body = match read_body(&mut down, &early, content_length, chunked) {
+        Ok(b) => b,
+        Err(BodyError::TooLarge) => {
+            record(
+                events,
+                host.to_string(),
+                Verdict::Block,
+                "body-too-large".into(),
+            );
+            return write_response(
+                &mut down,
+                413,
+                "Payload Too Large",
+                "blocked by guard: request body too large to scan\n",
+            );
+        }
+        Err(BodyError::Io) => {
+            record(events, host.to_string(), Verdict::Block, "bad-body".into());
+            return write_response(&mut down, 400, "Bad Request", "bad request body\n");
+        }
+    };
+    if let Some(f) = scanner.scan_bytes(&body) {
+        return reject_secret(&mut down, events, host, &f);
+    }
+
+    // Rewrite stand-ins. Real values exist only here in the proxy process.
+    let mut swaps: Vec<String> = Vec::new();
+    let target_rw = match tls.secrets.rewrite(host, target.as_bytes()) {
+        Ok(r) => r,
+        Err(block) => return reject_standin(&mut down, events, host, &block),
+    };
+    swaps.extend(target_rw.used);
+    let mut rewritten_headers: Vec<Vec<u8>> = Vec::new();
+    for line in &header_lines {
+        if line_lower(line).starts_with("content-length:") {
+            continue;
+        }
+        let rw = match tls.secrets.rewrite(host, line.as_bytes()) {
+            Ok(r) => r,
+            Err(block) => return reject_standin(&mut down, events, host, &block),
+        };
+        for u in rw.used {
+            if !swaps.contains(&u) {
+                swaps.push(u);
+            }
+        }
+        rewritten_headers.push(rw.data);
+    }
+    let body_rw = match tls.secrets.rewrite(host, &body) {
+        Ok(r) => r,
+        Err(block) => return reject_standin(&mut down, events, host, &block),
+    };
+    for u in body_rw.used {
+        if !swaps.contains(&u) {
+            swaps.push(u);
+        }
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(&target_rw.data);
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+    let mut saw_connection = false;
+    for line in &rewritten_headers {
+        let low = line_lower_bytes(line);
+        if low.starts_with(b"proxy-connection:")
+            || low.starts_with(b"proxy-authorization:")
+            || low.starts_with(b"expect:")
+            || low.starts_with(b"transfer-encoding:")
+        {
+            continue;
+        }
+        if low.starts_with(b"connection:") {
+            saw_connection = true;
+            out.extend_from_slice(b"Connection: close\r\n");
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    if chunked || had_content_length || !body_rw.data.is_empty() {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", body_rw.data.len()).as_bytes());
+    }
+    if !saw_connection {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&body_rw.data);
+
+    let server_name = server_name_for(host)?;
+    let client_conn = ClientConnection::new(tls.upstream.clone(), server_name)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut up = StreamOwned::new(client_conn, upstream_tcp);
+    record(events, host.to_string(), Verdict::Allow, allow_rule.clone());
+    if let Err(e) = up.write_all(&out).and_then(|_| up.flush()) {
+        let _ = write_response(
+            &mut down,
+            502,
+            "Bad Gateway",
+            &format!("upstream TLS {host}:{port}: {e}\n"),
+        );
+        return Ok(());
+    }
+    for name in swaps {
+        record(
+            events,
+            host.to_string(),
+            Verdict::Allow,
+            format!("secret-swap:{name}"),
+        );
+    }
+    let _ = io::copy(&mut up, &mut down);
+    down.conn.send_close_notify();
+    let _ = down.flush();
+    Ok(())
+}
+
+fn reject_standin<W: Write>(
+    client: &mut W,
+    events: &Arc<Mutex<Vec<DecisionEvent>>>,
+    host: &str,
+    block: &StandinBlock,
+) -> io::Result<()> {
+    let rule = format!("secret-standin:{}", block.name);
+    record(events, host.to_string(), Verdict::Block, rule.clone());
+    write_response(
+        client,
+        403,
+        "Forbidden",
+        &format!(
+            "blocked by guard: secret placeholder for {} is not allowed for {}\n",
+            block.name, host
+        ),
+    )
+}
+
+fn line_lower(line: &str) -> String {
+    line.to_ascii_lowercase()
+}
+
+fn line_lower_bytes(line: &[u8]) -> Vec<u8> {
+    line.iter().map(|b| b.to_ascii_lowercase()).collect()
+}
+
+fn server_name_for(host: &str) -> io::Result<ServerName<'static>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(host.to_string())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad upstream host name"))
+}
+
+struct PrefixedStream {
+    inner: UnixStream,
+    prefix: Vec<u8>,
+    pos: usize,
+}
+
+impl PrefixedStream {
+    fn new(inner: UnixStream, prefix: Vec<u8>) -> Self {
+        Self {
+            inner,
+            prefix,
+            pos: 0,
+        }
+    }
+}
+
+impl Read for PrefixedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Write for PrefixedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_http(
     mut client: UnixStream,
@@ -233,6 +709,7 @@ fn handle_http(
     policy: &Policy,
     scanner: &Scanner,
     events: &Arc<Mutex<Vec<DecisionEvent>>>,
+    tls: &TlsState,
 ) -> io::Result<()> {
     // Plain HTTP: absolute-form URI.
     let Some(rest_target) = target
@@ -381,6 +858,21 @@ fn handle_http(
     if let Some(f) = scanner.scan_bytes(&body) {
         return reject_secret(&mut client, events, &host, &f);
     }
+    if let Some(name) = tls
+        .secrets
+        .find_standin(head.as_bytes())
+        .or_else(|| tls.secrets.find_standin(rest))
+        .or_else(|| tls.secrets.find_standin(&body))
+    {
+        let rule = format!("secret-standin:{name}");
+        record(events, host.clone(), Verdict::Block, rule);
+        return write_response(
+            &mut client,
+            403,
+            "Forbidden",
+            &format!("blocked by guard: secret placeholder for {name} must use HTTPS\n"),
+        );
+    }
 
     let mut upstream = match connect_any(&addrs) {
         Ok(s) => s,
@@ -432,13 +924,14 @@ fn handle_http(
     Ok(())
 }
 
+#[derive(Debug)]
 enum BodyError {
     TooLarge,
     Io,
 }
 
-fn read_body(
-    client: &mut UnixStream,
+fn read_body<R: Read>(
+    client: &mut R,
     rest: &[u8],
     content_length: Option<usize>,
     chunked: bool,
@@ -473,13 +966,13 @@ fn read_body(
     }
 }
 
-struct PrefixReader<'a> {
-    client: &'a mut UnixStream,
+struct PrefixReader<'a, R> {
+    client: &'a mut R,
     prefix: Vec<u8>,
     pos: usize,
 }
 
-impl Read for PrefixReader<'_> {
+impl<R: Read> Read for PrefixReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos < self.prefix.len() {
             let n = (self.prefix.len() - self.pos).min(buf.len());
@@ -491,7 +984,7 @@ impl Read for PrefixReader<'_> {
     }
 }
 
-fn read_crlf_line(r: &mut PrefixReader) -> Result<String, BodyError> {
+fn read_crlf_line<R: Read>(r: &mut PrefixReader<'_, R>) -> Result<String, BodyError> {
     let mut line = Vec::new();
     loop {
         let mut b = [0u8; 1];
@@ -510,7 +1003,7 @@ fn read_crlf_line(r: &mut PrefixReader) -> Result<String, BodyError> {
     String::from_utf8(line[..line.len() - 2].to_vec()).map_err(|_| BodyError::Io)
 }
 
-fn read_chunked(r: &mut PrefixReader) -> Result<Vec<u8>, BodyError> {
+fn read_chunked<R: Read>(r: &mut PrefixReader<'_, R>) -> Result<Vec<u8>, BodyError> {
     let mut body = Vec::new();
     loop {
         let line = read_crlf_line(r)?;
@@ -551,7 +1044,7 @@ fn record(events: &Arc<Mutex<Vec<DecisionEvent>>>, host: String, verdict: Verdic
     }
 }
 
-fn read_headers(s: &mut UnixStream) -> io::Result<(String, Vec<u8>)> {
+fn read_headers<R: Read>(s: &mut R) -> io::Result<(String, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -582,7 +1075,7 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn write_response(s: &mut UnixStream, code: u16, reason: &str, body: &str) -> io::Result<()> {
+fn write_response<W: Write>(s: &mut W, code: u16, reason: &str, body: &str) -> io::Result<()> {
     let msg = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -744,7 +1237,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("proxy.sock");
         let events = Arc::new(Mutex::new(Vec::new()));
-        let mut h = start(&sock, test_policy(true), Scanner::default(), events.clone()).unwrap();
+        let mut h = start(
+            &sock,
+            test_policy(true),
+            Scanner::default(),
+            events.clone(),
+            ProxyConfig::default(),
+        )
+        .unwrap();
 
         // Local echo server.
         let srv = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -810,7 +1310,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let sock = d.path().join("proxy.sock");
         let events = Arc::new(Mutex::new(Vec::new()));
-        let mut h = start(&sock, test_policy(true), Scanner::default(), events).unwrap();
+        let mut h = start(
+            &sock,
+            test_policy(true),
+            Scanner::default(),
+            events,
+            ProxyConfig::default(),
+        )
+        .unwrap();
         let srv = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = srv.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -844,7 +1351,14 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let canary = "guard-canary-0123456789abcdef0123456789abcdef";
         let scanner = Scanner::new(&[canary.into()]);
-        let mut h = start(&sock, Policy::loopback_only(), scanner, events.clone()).unwrap();
+        let mut h = start(
+            &sock,
+            Policy::loopback_only(),
+            scanner,
+            events.clone(),
+            ProxyConfig::default(),
+        )
+        .unwrap();
         let srv = TcpListener::bind("127.0.0.1:0").unwrap();
         srv.set_nonblocking(true).unwrap();
         let port = srv.local_addr().unwrap().port();
@@ -950,5 +1464,286 @@ mod tests {
         assert_eq!(p.decide_network("127.0.0.1").verdict, Verdict::Block);
         let e = checked_addrs("127.0.0.1", 80, &p).unwrap_err();
         assert_eq!(e.rule, "block:127.0.0.0/8");
+    }
+
+    fn upstream_tls_material() -> (Vec<u8>, Arc<ServerConfig>) {
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+        ca_params.key_usages.push(KeyUsagePurpose::CrlSign);
+        ca_params.not_before = date_time_ymd(2020, 1, 1);
+        ca_params.not_after = date_time_ymd(2099, 1, 1);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = ca_cert.der().to_vec();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let mut params = CertificateParams::default();
+        params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        params.key_usages.push(KeyUsagePurpose::DigitalSignature);
+        params.not_before = date_time_ymd(2020, 1, 1);
+        params.not_after = date_time_ymd(2099, 1, 1);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        let certs = vec![cert.der().clone()];
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let mut cfg = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key_der)
+            .unwrap();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        (ca_der, Arc::new(cfg))
+    }
+
+    fn connect_tunnel(sock: &Path, port: u16) -> UnixStream {
+        let mut c = UnixStream::connect(sock).unwrap();
+        write!(
+            c,
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        )
+        .unwrap();
+        let (head, _) = read_headers(&mut c).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        c
+    }
+
+    fn client_tls(
+        stream: UnixStream,
+        proxy_ca_der: Vec<u8>,
+    ) -> StreamOwned<ClientConnection, UnixStream> {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(proxy_ca_der)).unwrap();
+        let mut cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let name = ServerName::IpAddress("127.0.0.1".parse::<IpAddr>().unwrap().into());
+        let conn = ClientConnection::new(Arc::new(cfg), name).unwrap();
+        StreamOwned::new(conn, stream)
+    }
+
+    #[test]
+    fn https_secret_swap_replaces_standin_only_for_allowed_host() {
+        let (upstream_ca, server_cfg) = upstream_tls_material();
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = srv.accept().unwrap();
+            let conn = ServerConnection::new(server_cfg).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let (head, early) = read_headers(&mut tls).unwrap();
+            let cl = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let body = read_body(&mut tls, &early, cl, false).unwrap();
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            tls.write_all(response).unwrap();
+            tls.flush().unwrap();
+            (head, body)
+        });
+
+        let real = "ghp_REAL_SWAP_SECRET_0123456789abcdef";
+        let secrets = SecretSet::from_parts(vec![(
+            "github".into(),
+            real.into(),
+            vec!["127.0.0.1".into()],
+        )])
+        .unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("proxy.sock");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut h = start(
+            &sock,
+            test_policy(true),
+            Scanner::default(),
+            events.clone(),
+            ProxyConfig {
+                secrets,
+                extra_roots_der: vec![upstream_ca],
+            },
+        )
+        .unwrap();
+        let tunnel = connect_tunnel(&sock, port);
+        let mut tls = client_tls(tunnel, h.ca_der.clone());
+        let body = format!(
+            "{{\"token\":\"GUARD_SECRET_github\",\"pad\":\"{}\"}}",
+            "x".repeat(32)
+        );
+        let req = format!(
+            "POST /v1/echo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer GUARD_SECRET_github\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tls.write_all(req.as_bytes()).unwrap();
+        tls.flush().unwrap();
+        let mut resp = String::new();
+        tls.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.ends_with("ok"), "{resp}");
+
+        let (head, got_body) = server.join().unwrap();
+        let head_s = String::from_utf8_lossy(head.as_bytes());
+        assert!(
+            head_s.contains(&format!("Authorization: Bearer {real}")),
+            "{head_s}"
+        );
+        assert!(!head_s.contains("GUARD_SECRET"), "{head_s}");
+        let body_s = String::from_utf8_lossy(&got_body);
+        assert!(body_s.contains(real), "{body_s}");
+        assert!(!body_s.contains("GUARD_SECRET_github"), "{body_s}");
+        // Content-Length was recomputed for the longer real secret.
+        assert!(
+            head_s.contains(&format!("Content-Length: {}", got_body.len())),
+            "{head_s}"
+        );
+        // The CA PEM bundle written for the box includes the guard CA.
+        let bundle = std::fs::read_to_string(d.path().join("ca.pem")).unwrap();
+        assert!(bundle.contains(&h.ca_pem));
+        h.stop();
+        let evs = events.lock().unwrap();
+        assert!(
+            evs.iter()
+                .any(|e| e.rule == "secret-swap:github" && e.verdict == Verdict::Allow)
+        );
+        for e in evs.iter() {
+            assert!(
+                !e.host.contains(real) && !e.rule.contains(real),
+                "record leaked secret"
+            );
+        }
+    }
+
+    #[test]
+    fn https_blocks_standin_for_wrong_host_and_canary_before_upstream() {
+        let (upstream_ca, _server_cfg) = upstream_tls_material();
+        let srv = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        let server = std::thread::spawn(move || {
+            srv.set_nonblocking(true).unwrap();
+            while !stop2.load(Ordering::SeqCst) {
+                match srv.accept() {
+                    Ok((tcp, _)) => {
+                        let _ = tcp.set_read_timeout(Some(Duration::from_millis(80)));
+                        let mut buf = [0u8; 2048];
+                        let n = (&tcp).read(&mut buf).unwrap_or(0);
+                        if n > 0 {
+                            seen2
+                                .lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let canary = "guard-canary-0123456789abcdef0123456789abcdef";
+        let real = "ghp_REAL_SWAP_SECRET_0123456789abcdef";
+        let secrets = SecretSet::from_parts(vec![
+            ("github".into(), real.into(), vec!["127.0.0.1".into()]),
+            (
+                "other".into(),
+                "OTHER-REAL-SECRET".into(),
+                vec!["api.example.invalid".into()],
+            ),
+        ])
+        .unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("proxy.sock");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut h = start(
+            &sock,
+            test_policy(true),
+            Scanner::new(&[canary.into()]),
+            events.clone(),
+            ProxyConfig {
+                secrets,
+                extra_roots_der: vec![upstream_ca],
+            },
+        )
+        .unwrap();
+
+        // Stand-in for a secret whose `for` does not include this host: 403.
+        let tunnel = connect_tunnel(&sock, port);
+        let mut tls = client_tls(tunnel, h.ca_der.clone());
+        let req = format!(
+            "GET /wrong HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Key: GUARD_SECRET_other\r\n\r\n"
+        );
+        tls.write_all(req.as_bytes()).unwrap();
+        tls.flush().unwrap();
+        let mut resp = String::new();
+        let _ = tls.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("not allowed"), "{resp}");
+        assert!(!resp.contains("OTHER-REAL-SECRET"), "{resp}");
+
+        // Canary in body is blocked before the stand-in swap/upstream request.
+        let tunnel = connect_tunnel(&sock, port);
+        let mut tls = client_tls(tunnel, h.ca_der.clone());
+        let body = format!("{{\"key\":\"GUARD_SECRET_github\",\"leak\":\"{canary}\"}}");
+        let req = format!(
+            "POST /leak HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tls.write_all(req.as_bytes()).unwrap();
+        tls.flush().unwrap();
+        let mut resp = String::new();
+        let _ = tls.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("outgoing secret"), "{resp}");
+
+        // Plain HTTP with a stand-in is refused (must use HTTPS).
+        let mut c = UnixStream::connect(&sock).unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{port}/plain HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Key: GUARD_SECRET_github\r\n\r\n"
+        );
+        c.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = c.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("must use HTTPS"), "{resp}");
+
+        std::thread::sleep(Duration::from_millis(120));
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        h.stop();
+        let seen = seen.lock().unwrap();
+        for s in seen.iter() {
+            assert!(
+                !s.contains("GUARD_SECRET"),
+                "stand-in reached upstream: {s}"
+            );
+            assert!(!s.contains(canary), "canary reached upstream: {s}");
+            assert!(!s.contains(real), "real secret reached upstream: {s}");
+            assert!(
+                !s.contains("OTHER-REAL-SECRET"),
+                "wrong secret reached upstream: {s}"
+            );
+        }
+        let evs = events.lock().unwrap();
+        assert!(evs.iter().any(|e| e.rule == "secret-standin:other"));
+        assert!(evs.iter().any(|e| e.rule == "secret-standin:github"));
+        assert!(evs.iter().any(|e| e.rule == "theft:canary"));
+        for e in evs.iter() {
+            let blob = format!("{} {} {}", e.host, e.rule, e.verdict.as_str());
+            assert!(
+                !blob.contains(real)
+                    && !blob.contains("OTHER-REAL-SECRET")
+                    && !blob.contains(canary),
+                "record leaked: {blob}"
+            );
+        }
     }
 }

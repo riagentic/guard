@@ -5,6 +5,7 @@
 
 use crate::snapshot::{SnapshotLimits, parse_size};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
@@ -79,6 +80,11 @@ pub struct Decision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretRule {
+    pub for_hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Network(String),
     FileWrite(String),
@@ -92,6 +98,7 @@ pub struct Policy {
     writable: Vec<String>,
     protected: Vec<String>,
     snapshot_limits: SnapshotLimits,
+    secrets: BTreeMap<String, SecretRule>,
 }
 
 impl Default for Policy {
@@ -103,6 +110,7 @@ impl Default for Policy {
             writable: vec![".".into()],
             protected: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
             snapshot_limits: SnapshotLimits::default(),
+            secrets: BTreeMap::new(),
         }
     }
 }
@@ -118,6 +126,7 @@ impl Policy {
             writable: vec![".".into()],
             protected: DEFAULT_PROTECTED.iter().map(|s| s.to_string()).collect(),
             snapshot_limits: SnapshotLimits::default(),
+            secrets: BTreeMap::new(),
         }
     }
 
@@ -143,6 +152,10 @@ impl Policy {
 
     pub fn snapshot_limits(&self) -> SnapshotLimits {
         self.snapshot_limits
+    }
+
+    pub fn secret_rules(&self) -> &BTreeMap<String, SecretRule> {
+        &self.secrets
     }
 
     /// Load defaults, then personal (may widen), then project (may only
@@ -226,6 +239,33 @@ impl Policy {
                 self.snapshot_limits.keep_days = days;
             }
         }
+        if let Some(secrets) = cfg.secrets {
+            for (name, sec) in secrets {
+                if !crate::secrets::valid_name(&name) {
+                    return Err(err(path, &format!("invalid secret name \"{name}\"")));
+                }
+                let raw = sec
+                    .for_hosts
+                    .ok_or_else(|| err(path, &format!("secrets.{name}: missing for = [...]")))?;
+                if raw.is_empty() {
+                    return Err(err(path, &format!("secrets.{name}: for cannot be empty")));
+                }
+                let mut hosts = Vec::new();
+                for h in raw {
+                    let p = normalize_pattern(&h).map_err(|e| err(path, &e))?;
+                    if p == "*" {
+                        return Err(err(
+                            path,
+                            &format!("secrets.{name}: wildcard \"*\" is refused; list servers"),
+                        ));
+                    }
+                    if !hosts.contains(&p) {
+                        hosts.push(p);
+                    }
+                }
+                self.secrets.insert(name, SecretRule { for_hosts: hosts });
+            }
+        }
         Ok(())
     }
 
@@ -307,6 +347,42 @@ impl Policy {
                     return Err(err(path, "project cannot loosen snapshots.keep_days"));
                 }
                 self.snapshot_limits.keep_days = days;
+            }
+        }
+        if let Some(secrets) = cfg.secrets {
+            for (name, sec) in secrets {
+                let Some(existing) = self.secrets.get(&name).cloned() else {
+                    return Err(err(
+                        path,
+                        &format!(
+                            "project cannot define secret \"{name}\"; add it to personal guard.toml"
+                        ),
+                    ));
+                };
+                let raw = sec
+                    .for_hosts
+                    .ok_or_else(|| err(path, &format!("secrets.{name}: missing for = [...]")))?;
+                let mut narrowed = Vec::new();
+                for h in raw {
+                    let p = normalize_pattern(&h).map_err(|e| err(path, &e))?;
+                    if p == "*" || !existing.for_hosts.iter().any(|base| covers(base, &p)) {
+                        return Err(err(
+                            path,
+                            &format!(
+                                "project cannot loosen personal secret \"{name}\" hosts with \"{h}\""
+                            ),
+                        ));
+                    }
+                    if !narrowed.contains(&p) {
+                        narrowed.push(p);
+                    }
+                }
+                self.secrets.insert(
+                    name,
+                    SecretRule {
+                        for_hosts: narrowed,
+                    },
+                );
             }
         }
         Ok(())
@@ -438,6 +514,8 @@ struct ConfigFile {
     files: Option<FilesSection>,
     #[serde(default)]
     snapshots: Option<SnapshotsSection>,
+    #[serde(default)]
+    secrets: Option<BTreeMap<String, SecretSection>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -458,6 +536,12 @@ struct FilesSection {
     ask_before: Option<Vec<String>>,
     #[serde(default)]
     protected: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SecretSection {
+    #[serde(default, rename = "for")]
+    for_hosts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -598,6 +682,13 @@ fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
         }
         _ => false,
     }
+}
+
+pub fn host_pattern_matches(pattern: &str, host: &str) -> bool {
+    let Ok(host) = normalize_host(host) else {
+        return false;
+    };
+    matches_pattern(pattern, &host)
 }
 
 fn matches_pattern(pattern: &str, host: &str) -> bool {
@@ -850,5 +941,39 @@ mod tests {
                 .rule
                 .starts_with("invalid-host")
         );
+    }
+
+    #[test]
+    fn secret_rules_load_and_project_only_narrows() {
+        let dir = tempfile::tempdir().unwrap();
+        let personal = dir.path().join("personal.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(
+            &personal,
+            "[secrets.github]\nfor = [\"api.github.com\", \"*.github.com\"]\n",
+        )
+        .unwrap();
+        let p = Policy::load(Some(&personal), None).unwrap();
+        let rule = &p.secret_rules()["github"];
+        assert_eq!(rule.for_hosts, vec!["api.github.com", "*.github.com"]);
+        assert!(host_pattern_matches("*.github.com", "raw.github.com"));
+        assert!(!host_pattern_matches("*.github.com", "github.com.evil"));
+
+        // Project may narrow for-hosts but cannot add hosts or define secrets.
+        std::fs::write(&project, "[secrets.github]\nfor = [\"api.github.com\"]\n").unwrap();
+        let p = Policy::load(Some(&personal), Some(&project)).unwrap();
+        assert_eq!(p.secret_rules()["github"].for_hosts, vec!["api.github.com"]);
+        std::fs::write(&project, "[secrets.github]\nfor = [\"evil.example.com\"]\n").unwrap();
+        let e = Policy::load(Some(&personal), Some(&project)).unwrap_err();
+        assert!(e.0.contains("cannot loosen personal secret"), "{}", e.0);
+        std::fs::write(&project, "[secrets.other]\nfor = [\"api.github.com\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), Some(&project)).is_err());
+
+        std::fs::write(&personal, "[secrets.github]\nfor = [\"*\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), None).is_err());
+        std::fs::write(&personal, "[secrets.github]\n").unwrap();
+        assert!(Policy::load(Some(&personal), None).is_err());
+        std::fs::write(&personal, "[secrets.bad-name]\nfor = [\"a.example\"]\n").unwrap();
+        assert!(Policy::load(Some(&personal), None).is_err());
     }
 }

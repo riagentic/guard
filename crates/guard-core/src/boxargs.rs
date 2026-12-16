@@ -133,6 +133,13 @@ pub fn plan(
         push(&mut args, "--unsetenv");
         push(&mut args, k);
     }
+    // Configured secrets exist inside the box only as their stand-in names.
+    for name in policy.secret_rules().keys() {
+        let k = crate::secrets::standin(name);
+        push(&mut args, "--setenv");
+        push(&mut args, &k);
+        push(&mut args, &k);
+    }
     push(&mut args, "--chdir");
     push(&mut args, &project.to_string_lossy());
 
