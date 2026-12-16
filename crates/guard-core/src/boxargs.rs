@@ -237,9 +237,6 @@ pub fn plan(
     }
     writable_dirs.push(PathBuf::from("/dev"));
     writable_dirs.push(PathBuf::from("/dev/shm"));
-    if !policy.writable().is_empty() {
-        writable_dirs.push(project.clone());
-    }
 
     let mut placeholders: Vec<PathBuf> = Vec::new();
     let profile = agent.map(|a| a.to_ascii_lowercase()).unwrap_or_default();
@@ -338,7 +335,11 @@ pub fn plan(
         add(&mut args, &["--ro-bind".into(), ps.clone(), ps.clone()][..]);
     } else if policy.writable().iter().any(|w| w == ".") {
         add(&mut args, &["--bind".into(), ps.clone(), ps.clone()][..]);
+        writable_dirs.push(project.clone());
     } else {
+        // Expose the whole project read-only first (even when it lives under
+        // the /tmp tmpfs), then open only the allowed subfolders.
+        add(&mut args, &["--ro-bind".into(), ps.clone(), ps.clone()][..]);
         for w in policy.writable() {
             let p = if w == "." {
                 project.clone()
@@ -366,13 +367,18 @@ pub fn plan(
                 protected_paths.insert(p);
             }
         }
-        // Drop paths beneath an already protected directory.
+        // Drop paths beneath an already protected directory. Paths outside
+        // the writable subfolders are already read-only via the project's
+        // read-only bind, so they need no extra mask or bind over it.
         let mut kept: Vec<PathBuf> = Vec::new();
         for p in protected_paths {
             if kept
                 .iter()
                 .any(|k| k.is_dir() && p.starts_with(k) && p != *k)
             {
+                continue;
+            }
+            if !under_writable(&project, &p, policy.writable()) {
                 continue;
             }
             if let Some(s) = p.to_str() {
@@ -412,6 +418,16 @@ pub fn plan(
         project,
         agent: agent.map(str::to_string),
     })
+}
+
+fn under_writable(project: &Path, path: &Path, writable: &[String]) -> bool {
+    let Ok(rel) = path.strip_prefix(project) else {
+        return false;
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    writable
+        .iter()
+        .any(|w| w == "." || rel == *w || rel.starts_with(&format!("{w}/")))
 }
 
 fn prepare_decoy(
@@ -719,6 +735,52 @@ mod tests {
                 missing.display()
             )),
             "{a}"
+        );
+    }
+
+    #[test]
+    fn narrowed_writable_keeps_project_read_only_and_opens_only_subfolder() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let home = root.join("home");
+        let project = root.join("project");
+        let sock = root.join("sock");
+        let empty = sock.join("empty");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(project.join("notes")).unwrap();
+        fs::create_dir_all(&empty).unwrap();
+        let policy_file = root.join("guard.toml");
+        fs::write(&policy_file, "[files]\nwritable = [\"notes\"]\n").unwrap();
+        let p = Policy::load(None, Some(&policy_file)).unwrap();
+        let canary_dir = root.join("canaries");
+        let dirs = BoxDirs {
+            socket_dir: &sock,
+            empty_dir: &empty,
+            canary_dir: &canary_dir,
+        };
+        let plan = plan(&p, &home, &project, None, &dirs, &[]).unwrap();
+        let a = plan.args.join(" ");
+        assert!(
+            a.contains(&format!(
+                "--ro-bind {} {}",
+                project.display(),
+                project.display()
+            )),
+            "{a}"
+        );
+        assert!(
+            a.contains(&format!(
+                "--bind {} {}",
+                project.join("notes").display(),
+                project.join("notes").display()
+            )),
+            "{a}"
+        );
+        assert!(plan.writable_dirs.contains(&project.join("notes")));
+        assert!(
+            !plan.writable_dirs.contains(&project),
+            "{:?}",
+            plan.writable_dirs
         );
     }
 

@@ -235,7 +235,7 @@ pub fn execute(
                     let _ = child.wait();
                     break 1;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(3));
             }
             Err(e) => {
                 stop_reason = Some(format!("guard: wait failed: {e}"));

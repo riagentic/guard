@@ -182,15 +182,18 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let notifier_stop = Arc::new(AtomicBool::new(false));
-    let notifier =
-        spawn_exec_notifier(listener, opts.approve_socket.clone(), notifier_stop.clone());
+    let (notifier, wake_fd) = match spawn_exec_notifier(listener, opts.approve_socket.clone()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("guard relay: approval gate thread: {e} (fail closed)");
+            return 1;
+        }
+    };
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            notifier_stop.store(true, Ordering::SeqCst);
-            let _ = notifier.join();
+            stop_notifier(wake_fd, notifier);
             eprintln!("guard relay: cannot start {}: {e}", opts.command[0]);
             return 127;
         }
@@ -198,14 +201,12 @@ pub fn run(args: &[String]) -> i32 {
     let status = match child.wait() {
         Ok(s) => s,
         Err(e) => {
-            notifier_stop.store(true, Ordering::SeqCst);
-            let _ = notifier.join();
+            stop_notifier(wake_fd, notifier);
             eprintln!("guard relay: wait: {e}");
             return 1;
         }
     };
-    notifier_stop.store(true, Ordering::SeqCst);
-    let _ = notifier.join();
+    stop_notifier(wake_fd, notifier);
     stop.store(true, Ordering::SeqCst);
     use std::os::unix::process::ExitStatusExt;
     if let Some(c) = status.code() {
@@ -316,24 +317,38 @@ fn install_exec_notifier() -> io::Result<i32> {
 fn spawn_exec_notifier(
     listener: i32,
     approve_socket: Option<String>,
-    stop: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+) -> io::Result<(std::thread::JoinHandle<()>, i32)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (read_fd, write_fd) = (fds[0], fds[1]);
+    let handle = std::thread::spawn(move || {
         let mut initial = true;
-        while !stop.load(Ordering::SeqCst) {
-            let mut pfd = libc::pollfd {
-                fd: listener,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let pr = unsafe { libc::poll(&mut pfd, 1, 50) };
+        loop {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: listener,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let pr = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
             if pr < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
                 break;
             }
-            if pr == 0 {
+            if pfds[1].revents != 0 {
+                break;
+            }
+            if pfds[0].revents == 0 {
                 continue;
             }
             let mut req: SeccompNotif = unsafe { std::mem::zeroed() };
@@ -381,8 +396,20 @@ fn spawn_exec_notifier(
         }
         unsafe {
             libc::close(listener);
+            libc::close(read_fd);
         }
-    })
+    });
+    Ok((handle, write_fd))
+}
+
+/// Wake the notifier thread and wait for it to close the listener.
+fn stop_notifier(wake_fd: i32, handle: std::thread::JoinHandle<()>) {
+    let byte = [1u8];
+    unsafe {
+        let _ = libc::write(wake_fd, byte.as_ptr() as *const libc::c_void, 1);
+        libc::close(wake_fd);
+    }
+    let _ = handle.join();
 }
 
 fn exec_allowed(req: &SeccompNotif, approve_socket: Option<&str>) -> bool {

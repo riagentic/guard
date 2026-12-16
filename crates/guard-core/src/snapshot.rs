@@ -293,7 +293,6 @@ impl Store {
             if hash_file(&tmp)? != hash {
                 return Err(io::Error::other("file changed while snapshotting"));
             }
-            File::open(&tmp)?.sync_all()?;
             fs::rename(&tmp, &dst)?;
             Ok(())
         })();
@@ -376,6 +375,10 @@ impl Store {
 
     fn gc_locked(&self, idx: &Index) -> Result<(), String> {
         let (keep, _) = self.referenced(&idx.steps);
+        self.gc_with_keep(&keep)
+    }
+
+    fn gc_with_keep(&self, keep: &BTreeSet<String>) -> Result<(), String> {
         let objects = self.dir.join("objects");
         let Ok(shards) = fs::read_dir(&objects) else {
             return Ok(());
@@ -405,6 +408,22 @@ impl Store {
         let _lock = lock_store(&self.dir)?;
         let idx = self.load_index()?;
         self.gc_locked(&idx)
+    }
+
+    /// Collect old objects but keep this run's baseline cached for the next run.
+    fn gc_unreferenced_keep(&self, baseline: &Snapshot) -> Result<(), String> {
+        if !self.dir.exists() {
+            return Ok(());
+        }
+        let _lock = lock_store(&self.dir)?;
+        let idx = self.load_index()?;
+        let (mut keep, _) = self.referenced(&idx.steps);
+        for entry in baseline.values() {
+            if matches!(entry.kind, FileKind::File) {
+                keep.insert(entry.hash.clone());
+            }
+        }
+        self.gc_with_keep(&keep)
     }
 
     fn validate_manifest(&self, manifest: &Snapshot) -> Result<(), String> {
@@ -584,7 +603,9 @@ impl Pending {
     /// its snapshot id. An unchanged run leaves no step.
     pub fn finish(mut self, agent: &str, diff: &Diff) -> Result<Option<String>, String> {
         if diff.is_empty() {
-            let _ = self.store.gc_unreferenced();
+            // Keep the baseline objects cached for the next run; older
+            // unreferenced objects are collected now.
+            let _ = self.store.gc_unreferenced_keep(&self.before);
             self.done = true;
             return Ok(None);
         }
