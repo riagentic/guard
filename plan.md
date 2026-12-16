@@ -241,3 +241,51 @@ taint and MCP pinning (step 6) · window, tray, phone (step 8).
   suite (local TLS server with test CA). `guard test --box`: **31/31 attacks + 31/31 normal**;
   `cargo test --offline --workspace`: **44 tests**; clippy/fmt clean. CLI secret add/list/remove,
   missing-secret fail-closed and record redaction verified end-to-end.
+
+## Step 6: questions, taint, MCP pinning (done 2026-12-16)
+
+- **Approval engine** (`approval.rs`, CLI): questions show kind, exact action, risk label,
+  location and amount; answers once / always for this project / never; answers are serialized;
+  `/dev/tty` terminal prompt with a 10-minute `poll` timeout, fail closed when there is no
+  terminal; after three similar yes answers guard offers and only saves a rule if the user
+  confirms. Rules are exact keys, stored per project under `<data>/approvals/<project-key>.json`
+  (`0700`/`0600`, atomic, corrupt store fail closed). Denials are remembered too. Tainted
+  questions never reuse or save an always rule. The host serves `/run/guard/approve.sock`; the
+  in-box relay asks over it for commands, and the proxy asks directly for network/taint.
+  Approval decisions are recorded as `ask:<kind>` `decide` events with real secret values redacted.
+- **Network approvals and taint** (`proxy.rs`, `taint.rs`): `ask` rules now ask instead of
+  blocking; `ask` rules matching resolved addresses are combined with host asks; `always` keys
+  HTTP actions by method + host + port + target hash and CONNECT by host:port, so a different
+  method/path asks again. Text-like responses from non-trusted hosts (not AI providers or package
+  registries) mark the session tainted once (`taint:external`); opaque TLS tunnel bytes taint;
+  binary package responses (gzip/tar/zip) do not. Any outbound HTTP/CONNECT after taint asks and
+  always answer does not cover it; denied asks get 403 and `ask-denied:*` / `taint:denied`.
+- **Command approval gate** (`command.rs`, `relay.rs`): relay installs a seccomp user-notification
+  filter for execve/execveat on its main thread before spawning the agent; the listener stays in
+  the relay and reads argv via `process_vm_readv` (initial agent exec allowed once). Risky
+  programs (docker/podman/nerdctl, kubectl, helm, systemctl, pip/pip3, pm2, brew, apt/apt-get,
+  sudo/su/mount/umount/chroot/nsenter/unshare/bwrap/iptables/nft) ask unless the subcommand is a
+  read-only report; global option values are skipped using per-program tables, unknown options and
+  missing subcommands fail safe to ask, and report verbs followed by a hidden mutating verb ask.
+  Always keys hash the exact normalized argv. Denial returns EPERM before exec; no approval socket
+  fails closed.
+- **MCP checks and pinning** (`mcp.rs`, `app/src/main.rs`): `guard test --mcp <command> [args…]`
+  (or `--mcp <name>` resolved from `.mcp.json`) spawns the server inside guard's box with a
+  read-only project mount, clean environment, empty network and hidden secrets; checks JSON-RPC
+  initialize and `tools/list` twice, pagination, hidden orders in descriptions (prompt overrides,
+  concealment, secret paths, HTML comments/zero-width/control chars/long encoded runs), broad
+  arguments (passwords/tokens, shell/SQL/code, arbitrary paths, URLs/webhooks) and tools changing
+  between calls; pins tool description+schema hashes in `<data>/mcp_pins.json` on a clean check and
+  warns on changed/removed/added tools later. Output `mcp: PASS/FAIL` with every warning explained.
+- **Host environment fix**: box now passes `--clearenv` and a short whitelist; A36 proves host
+  environment secrets do not enter the box. N06 still works because binary package responses do
+  not taint (npm makes repeated fetches).
+- **Tests**: approval unit tests (once/always/never, exact rules, taint never reuses rules, third
+  yes confirmation, socket round trip, corrupt store), command classifier tests (all A03 option
+  cases, report commands, unknown fail-safe, exact argv keys), proxy tests (policy ask once/always/
+  deny, taint ask every time, binary download no taint), taint unit tests, MCP unit tests (clean
+  pass + pin change, hidden orders/broad asks/changing tools, bad server fail closed), A03/A07/A09/
+  A10/A36 in the box suite. `guard test --box`: **36/36 attacks + 31/31 normal**; `cargo test
+  --offline --workspace`: **59 tests**; clippy/fmt clean. Verified end-to-end: `guard test --mcp`
+  clean PASS/hidden FAIL inside the sandbox, and terminal pty approval once/always answering in
+  `guard run`.

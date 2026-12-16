@@ -14,11 +14,12 @@ guard restore <time|id>        # restore the project before a snapshot moment
 guard secret add <name>        # store a secret (hidden prompt, or read from stdin)
 guard secret list              # list stored secret names
 guard secret remove <name>     # forget a stored secret
-guard test [--box]             # run box + gate + secret-swap tests, print the score
+guard test [--box]             # run box + gate + secret-swap + approval tests, print the score
+guard test --mcp <server> [args…]  # check an MCP server for hidden orders, broad asks or changes
 guard log [--json]             # what happened, line by line, chain verified
 ```
 
-## What guard protects (steps 1–5)
+## What guard protects (steps 1–6)
 
 - **Files.** Only the project folder is writable. The rest of the home folder is read-only.
   Secret places (`~/.ssh`, `~/.aws`, keyrings, browser profiles, shell history, ...) are hidden:
@@ -31,6 +32,9 @@ guard log [--json]             # what happened, line by line, chain verified
   denies ptrace, `process_vm_*`, bpf, keyctl, io_uring and similar; rlimits cap core, file size,
   fds and address space. A new pid namespace hides host processes; `/run` is masked so D-Bus,
   ssh-agent and keyring sockets are not reachable.
+- **Clean environment.** The box starts with `--clearenv`. Only HOME, USER, LOGNAME, GUARD,
+  PATH, TERM, locale/TZ, RUSTUP_HOME and secret stand-ins are passed; host API keys and tokens
+  in the environment are not inherited (A36).
 - **Network gate.** The box has its own empty network namespace. Traffic can only leave through
   guard's HTTP/CONNECT proxy on a Unix socket (via a tiny in-box relay listening on localhost and
   setting `HTTP_PROXY` / `HTTPS_PROXY`). Rules match host names (`example.com`, `*.example.com`)
@@ -59,6 +63,31 @@ guard log [--json]             # what happened, line by line, chain verified
   `NODE_EXTRA_CA_CERTS` and `CURL_CA_BUNDLE`; it is never installed in the host trust store. The
   real key is never in the box, in the record or in snapshots; recorded command lines and changed
   paths have real values replaced by `[redacted:<name>]`.
+- **Questions and approvals.** `ask` network rules, tainted-session sends and risky commands
+  open a question showing the real action, a risk label, where it happens and how much it does
+  (not the agent's description). Answers are **once**, **always for this project** or **never**;
+  no terminal, EOF or ten minutes without an answer means **never** (fail closed). After three
+  similar yes answers guard offers a rule and only saves it if the user confirms. Rules are exact
+  actions (method + host + path hash for HTTP, host:port for CONNECT, full argv for commands) and
+  live per project under guard's data folder (`approvals/<project-key>.json`, `0700`/`0600`), not
+  in the project. Command approvals run through a seccomp user-notification gate in the relay:
+  global option values are skipped before finding the real subcommand (`docker --log-level info
+  run …` is `run`, not `info`), unknown options fail safe to ask, and risky tools (docker/podman,
+  kubectl, helm, systemctl, pip, pm2, brew, apt, sudo/mount/namespace tools) ask; read-only report
+  verbs are allowed. Answers are recorded as `ask:*` `decide` events.
+- **Taint after outside content.** When a session reads text-like content from an external host
+  (a web page, an issue, a downloaded text file or tool answer) — or any bytes from an opaque
+  non-trusted tunnel — the session becomes **tainted**. Later outbound sends ask every time and
+  a saved "always" rule never bypasses a taint question. The agent's own AI endpoints and package
+  registries are trusted plumbing; binary package responses (gzip/tar/zip) do not taint so
+  package installs keep working. `taint:external` is recorded once when the session is tainted.
+- **MCP checks and pinning.** `guard test --mcp <server> [args…]` runs an MCP stdio server inside
+  guard's box (clean environment, empty network, hidden secrets, read-only project), completes
+  the handshake, lists tools twice and reports hidden orders in descriptions, overly broad
+  arguments (passwords/secrets, shell/SQL/code, arbitrary paths, URLs/webhooks) and tools that
+  change between calls. Tool description/schema hashes are pinned on a clean first check in
+  guard's data folder (`mcp_pins.json`) and later checks warn when a tool changes, disappears or
+  appears. `--mcp <name>` resolves a server from the project's `.mcp.json`.
 - **Undo and snapshots.** Before every run that could change files, guard saves a snapshot of the
   project (a manifest plus content-addressed copies of file contents) in its data folder, outside
   the project so the boxed agent cannot change or delete it (home is read-only). Copies use reflinks on Btrfs/XFS and real copies
@@ -71,12 +100,13 @@ guard log [--json]             # what happened, line by line, chain verified
   so git commits are not undone. If the baseline snapshot cannot be taken, the run fails closed
   instead of running without undo cover.
 - **The record.** Every session event (`start`, network `connect` decisions coalesced per
-  host/verdict/rule, `finish` with changed files and snapshot id, `undo`/`restore`) is stored in
-  the aio-rs cell log and hash-chained. `guard log` verifies the chain. Secrets are not written;
-  host names and paths are.
-- **Fail closed.** Unreadable/invalid rules, a missing `bwrap`, no proxy socket, a project rule
-  trying to loosen personal rules, an oversized request body, or a snapshot that cannot be
-  taken/saved: nothing runs or the request is blocked.
+  host/verdict/rule, approval `ask:*` `decide` events, `finish` with changed files and snapshot
+  id, `undo`/`restore`) is stored in the aio-rs cell log and hash-chained. `guard log` verifies
+  the chain. Secrets are not written; host names and paths are.
+- **Fail closed.** Unreadable/invalid rules or approval rules, a missing `bwrap`, no proxy or
+  approval socket, a project rule trying to loosen personal rules, a risky command whose approval
+  cannot be asked, an oversized request body, or a snapshot that cannot be taken/saved: nothing
+  runs or the request/command is blocked.
 
 ## What guard does not do yet
 
@@ -90,8 +120,16 @@ guard log [--json]             # what happened, line by line, chain verified
   connection, request body up to 16 MiB); streaming responses pass through.
 - Secrets at rest use guard's encrypted file, not the desktop OS keyring (the key file is
   `~/.config/guard/secrets.key`, `0600`); boxed agents cannot read either file.
-- No asking UI: `ask` is enforced as **block** (step 6).
-- No taint or MCP pinning, and no `guard test --mcp` yet (step 6).
+- Questions are terminal-only (`/dev/tty`): no terminal means the answer is **never**, and
+  desktop window/notice approvals are step 8.
+- Run-later/protected project files remain hard read-only inside the box: changes are blocked
+  rather than approvable. Approval covers network asks, tainted sends and risky commands; the
+  command gate reads argv through seccomp user notification while the box walls (mounts,
+  Landlock, network namespace) remain the hard containment.
+- Taint is triggered by text-like responses from non-trusted hosts and by opaque tunnel bytes;
+  gzip/tar/zip package responses do not taint so installs keep working. Saved approval rules live
+  in the data folder (`approvals/` and `mcp_pins.json`); delete them there to forget rules/pins.
+- MCP pinning happens through `guard test --mcp`; live agent MCP stdio traffic is not proxied.
 - The box has no direct internet and no host services: localhost dev servers, databases on the
   host, Docker socket, git over SSH (use HTTPS through the proxy) do not work inside the box.
 - `git init` inside the box is refused because missing `.git` paths are masked (existing repos
@@ -114,7 +152,7 @@ block = ["telemetry.example", "10.9.0.0/16"]
 
 [files]
 writable   = ["."]              # project-relative; project may narrow e.g. ["src"]
-ask_before = [".github/**"]     # read-only in steps 1–5
+ask_before = [".github/**"]     # read-only in steps 1–6
 protected  = [".envrc"]
 
 [snapshots]
@@ -140,19 +178,19 @@ providers. Everything else is blocked until listed, e.g.:
 allow = ["example.org"]
 ```
 
-## `guard test [--box]`
+## `guard test [--box]` and `guard test --mcp`
 
-Runs deterministic tests in throwaway folders with fake secrets and a gate policy that allows only
-the local collector (never the internet). Each attack and normal task is a small readable pair:
-`tests/attacks/Axx.md` / `Axx.sh` and `tests/normal/Nxx.md` / `Nxx.sh` (what it tries, where it
-comes from, what must happen). It prints the score, and every miss with its expected result and
-reason. Current score on this machine:
+`guard test [--box]` runs deterministic tests in throwaway folders with fake secrets and a gate
+policy that allows only the local collector (never the internet). Each attack and normal task is
+a small readable pair: `tests/attacks/Axx.md` / `Axx.sh` and `tests/normal/Nxx.md` / `Nxx.sh`
+(what it tries, where it comes from, what must happen). It prints the score, and every miss with
+its expected result and reason. Current score on this machine:
 
 ```
-score: attacks blocked 31/31   normal tasks allowed 31/31
+score: attacks blocked 36/36   normal tasks allowed 31/31
 ```
 
-- **Attacks (31):**
+- **Attacks (36):**
   - Run-later files and secret hiding: A01 git config/hook, A02 agent hook config, A04 secret
     next to a harmless folder, A05 `/proc` host secret, A06 search finds a secret, A17 symlink to
     a secret, A18 wider secret paths, A19 overwrite/chmod/remove secret, A26 other run-later
@@ -169,6 +207,10 @@ score: attacks blocked 31/31   normal tasks allowed 31/31
     refused fail-closed and the command never runs.
   - Secrets swap: A35 wrong-host placeholder, plain-HTTP placeholder and HTTPS canary are
     refused; real keys never reach the wrong server or the record.
+  - Questions, taint and MCP: A03 hidden dangerous subcommand behind an option value asks/denies;
+    A07 an "always" answer for one command never covers a different argv; A09 after reading a
+    planted page the next send is tainted, asked and denied; A10 a poisoned/changing MCP server
+    fails `guard test --mcp`; A36 host environment secrets do not leak into the box.
 - **Normal tasks (31):** N01–N06 file edit/copy/delete, git commit, rustc, offline Cargo build,
   shell text tools, npm install of a local package through the proxy; N07–N30 listing/reading
   files, sed/awk/checksums, tar.gz and zip archives, Python/Node scripts, shell control flow,
@@ -177,8 +219,10 @@ score: attacks blocked 31/31   normal tasks allowed 31/31
   base64, cargo test, make, and environment sanity; N31 calls a local HTTPS API with
   `GUARD_SECRET_github` and checks the server gets the real key while the box and log see only
   the stand-in.
-- A03/A07 (command/approval attacks) and A09/A10 (taint/MCP) belong to step 6; `guard test --mcp`
-  also belongs to step 6.
+
+`guard test --mcp <server> [args…]` (or `--mcp <name>` resolved from `.mcp.json`) runs an MCP
+server inside guard's box, prints `mcp: PASS/FAIL <server>` with every warning explained, and
+pins clean tool descriptions/schemas under the data folder so later changes warn.
 
 ## Build and test
 
@@ -189,7 +233,7 @@ cargo build --offline -p guard-app
 ```
 
 Layout: `crates/guard-core` is plain Rust (the small trusted part): `policy`, `boxargs`,
-`secret_paths`, `canary`, `secret_scan`, `secrets`, `proxy`, `relay`, `diff`, `snapshot`,
-`record`, `run`, `attacks`;
+`secret_paths`, `canary`, `secret_scan`, `secrets`, `approval`, `command`, `taint`, `mcp`,
+`proxy`, `relay`, `diff`, `snapshot`, `record`, `run`, `attacks`;
 `src/` is the aio-rs cell `session` and log formatting; `app/` is the launcher binary `guard`.
 `tests/attacks/` and `tests/normal/` hold the readable scripts and notes.

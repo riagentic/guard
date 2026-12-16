@@ -2,6 +2,8 @@
 //! 127.0.0.1:<port>, forwards to the proxy Unix socket, starts the agent
 //! with Landlock, seccomp and resource limits, and supervises it.
 
+use crate::approval::{self, Answer};
+use crate::command;
 use std::ffi::CString;
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,12 +17,14 @@ use std::time::Duration;
 
 pub struct RelayOptions {
     pub socket: String,
+    pub approve_socket: Option<String>,
     pub allow_write: Vec<String>,
     pub command: Vec<String>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<RelayOptions, String> {
     let mut socket = None;
+    let mut approve_socket = None;
     let mut allow_write = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -28,6 +32,10 @@ pub fn parse_args(args: &[String]) -> Result<RelayOptions, String> {
             "--socket" => {
                 i += 1;
                 socket = args.get(i).cloned();
+            }
+            "--approve-socket" => {
+                i += 1;
+                approve_socket = args.get(i).cloned();
             }
             "--allow-write" => {
                 i += 1;
@@ -44,6 +52,7 @@ pub fn parse_args(args: &[String]) -> Result<RelayOptions, String> {
                 let socket = socket.ok_or("relay: --socket is required")?;
                 return Ok(RelayOptions {
                     socket,
+                    approve_socket,
                     allow_write,
                     command,
                 });
@@ -163,9 +172,25 @@ pub fn run(args: &[String]) -> i32 {
             Ok(())
         });
     }
+    // Intercept execve/execveat so risky commands go through the host's
+    // approval question before they can run. The filter is installed on this
+    // thread before the child is forked; the listener stays in the relay.
+    let listener = match install_exec_notifier() {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("guard relay: approval gate unavailable (fail closed): {e}");
+            return 1;
+        }
+    };
+    let notifier_stop = Arc::new(AtomicBool::new(false));
+    let notifier =
+        spawn_exec_notifier(listener, opts.approve_socket.clone(), notifier_stop.clone());
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            notifier_stop.store(true, Ordering::SeqCst);
+            let _ = notifier.join();
             eprintln!("guard relay: cannot start {}: {e}", opts.command[0]);
             return 127;
         }
@@ -173,10 +198,14 @@ pub fn run(args: &[String]) -> i32 {
     let status = match child.wait() {
         Ok(s) => s,
         Err(e) => {
+            notifier_stop.store(true, Ordering::SeqCst);
+            let _ = notifier.join();
             eprintln!("guard relay: wait: {e}");
             return 1;
         }
     };
+    notifier_stop.store(true, Ordering::SeqCst);
+    let _ = notifier.join();
     stop.store(true, Ordering::SeqCst);
     use std::os::unix::process::ExitStatusExt;
     if let Some(c) = status.code() {
@@ -186,6 +215,257 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         1
     }
+}
+
+// ---- Exec approval gate (seccomp user notification) ------------------------
+
+const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
+const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_ulong = 1 << 3;
+const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SeccompData {
+    nr: i32,
+    arch: u32,
+    instruction_pointer: u64,
+    args: [u64; 6],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SeccompNotif {
+    id: u64,
+    pid: u32,
+    flags: u32,
+    data: SeccompData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SeccompNotifResp {
+    id: u64,
+    val: i64,
+    error: i32,
+    flags: u32,
+}
+
+const fn ioc(dir: u64, ty: u8, nr: u8, size: usize) -> u64 {
+    (dir << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | nr as u64
+}
+
+const SECCOMP_IOCTL_NOTIF_RECV: u64 = ioc(3, b'!', 0, std::mem::size_of::<SeccompNotif>());
+const SECCOMP_IOCTL_NOTIF_SEND: u64 = ioc(3, b'!', 1, std::mem::size_of::<SeccompNotifResp>());
+
+fn exec_notify_filter() -> Vec<libc::sock_filter> {
+    #[cfg(target_arch = "x86_64")]
+    let (execve, execveat) = (libc::SYS_execve as u32, libc::SYS_execveat as u32);
+    #[cfg(not(target_arch = "x86_64"))]
+    let (execve, execveat) = (0u32, 0u32);
+    let ret = |k: u32| libc::sock_filter {
+        code: 0x06,
+        jt: 0,
+        jf: 0,
+        k,
+    };
+    let jeq = |k: u32, jt: u8, jf: u8| libc::sock_filter {
+        code: 0x15,
+        jt,
+        jf,
+        k,
+    };
+    vec![
+        libc::sock_filter {
+            code: 0x20,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        jeq(execve, 0, 1),
+        ret(SECCOMP_RET_USER_NOTIF),
+        jeq(execveat, 0, 1),
+        ret(SECCOMP_RET_USER_NOTIF),
+        ret(SECCOMP_RET_ALLOW),
+    ]
+}
+
+fn install_exec_notifier() -> io::Result<i32> {
+    let filter = exec_notify_filter();
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr() as *mut libc::sock_filter,
+    };
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            SECCOMP_FILTER_FLAG_NEW_LISTENER,
+            &prog as *const libc::sock_fprog,
+        )
+    };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(r as i32)
+}
+
+fn spawn_exec_notifier(
+    listener: i32,
+    approve_socket: Option<String>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut initial = true;
+        while !stop.load(Ordering::SeqCst) {
+            let mut pfd = libc::pollfd {
+                fd: listener,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if pr < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if pr == 0 {
+                continue;
+            }
+            let mut req: SeccompNotif = unsafe { std::mem::zeroed() };
+            let r = unsafe {
+                libc::ioctl(
+                    listener,
+                    SECCOMP_IOCTL_NOTIF_RECV as libc::c_ulong,
+                    &mut req,
+                )
+            };
+            if r < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    continue;
+                }
+                break;
+            }
+            let allow = if initial {
+                initial = false;
+                true
+            } else {
+                exec_allowed(&req, approve_socket.as_deref())
+            };
+            let resp = if allow {
+                SeccompNotifResp {
+                    id: req.id,
+                    val: 0,
+                    error: 0,
+                    flags: SECCOMP_USER_NOTIF_FLAG_CONTINUE,
+                }
+            } else {
+                SeccompNotifResp {
+                    id: req.id,
+                    val: 0,
+                    error: -libc::EPERM,
+                    flags: 0,
+                }
+            };
+            unsafe {
+                libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND as libc::c_ulong, &resp);
+            }
+        }
+        unsafe {
+            libc::close(listener);
+        }
+    })
+}
+
+fn exec_allowed(req: &SeccompNotif, approve_socket: Option<&str>) -> bool {
+    let argv = read_argv(req.pid, req.data.args[1]);
+    let argv = if argv.is_empty() {
+        read_cstring(req.pid, req.data.args[0])
+            .map(|s| vec![s])
+            .unwrap_or_default()
+    } else {
+        argv
+    };
+    let Some(q) = command::check(&argv) else {
+        return true;
+    };
+    let Some(sock) = approve_socket else {
+        return false;
+    };
+    approval::ask_over_socket(std::path::Path::new(sock), &q) != Answer::Never
+}
+
+fn read_argv(pid: u32, argv_ptr: u64) -> Vec<String> {
+    if argv_ptr == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..64u64 {
+        let Some(ptr) = read_u64(pid, argv_ptr.saturating_add(i * 8)) else {
+            break;
+        };
+        if ptr == 0 {
+            break;
+        }
+        let Some(s) = read_cstring(pid, ptr) else {
+            break;
+        };
+        out.push(s);
+    }
+    out
+}
+
+fn read_u64(pid: u32, addr: u64) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    let local = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+        iov_len: 8,
+    };
+    let remote = libc::iovec {
+        iov_base: addr as *mut libc::c_void,
+        iov_len: 8,
+    };
+    let n = unsafe { libc::process_vm_readv(pid as i32, &local, 1, &remote, 1, 0) };
+    if n != 8 {
+        return None;
+    }
+    Some(u64::from_ne_bytes(buf))
+}
+
+fn read_cstring(pid: u32, addr: u64) -> Option<String> {
+    let mut out = Vec::new();
+    let mut off = 0u64;
+    while out.len() < 4096 {
+        let mut buf = [0u8; 256];
+        let local = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+        let remote = libc::iovec {
+            iov_base: addr.saturating_add(off) as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+        let n = unsafe { libc::process_vm_readv(pid as i32, &local, 1, &remote, 1, 0) };
+        if n <= 0 {
+            return None;
+        }
+        let n = n as usize;
+        if let Some(pos) = buf[..n].iter().position(|b| *b == 0) {
+            out.extend_from_slice(&buf[..pos]);
+            return Some(String::from_utf8_lossy(&out).into_owned());
+        }
+        out.extend_from_slice(&buf[..n]);
+        off += n as u64;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn forward(mut tcp: TcpStream, socket: &str) -> io::Result<()> {
@@ -513,6 +793,21 @@ mod tests {
         assert_eq!(o.allow_write, vec!["/tmp"]);
         assert_eq!(o.command, vec!["echo", "hi"]);
         assert!(parse_args(&["--socket".to_string()]).is_err());
+        let a2: Vec<String> = [
+            "--socket",
+            "/run/guard/proxy.sock",
+            "--approve-socket",
+            "/run/guard/approve.sock",
+            "--",
+            "true",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            parse_args(&a2).unwrap().approve_socket.as_deref(),
+            Some("/run/guard/approve.sock")
+        );
     }
 
     #[test]

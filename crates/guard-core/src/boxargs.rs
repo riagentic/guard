@@ -108,7 +108,9 @@ pub fn plan(
     ] {
         push(&mut args, flag);
     }
-    // The box gets a clean, well-known HOME and no host GUI/keyring sockets.
+    // The box gets a clean environment: host API keys, tokens and other
+    // secret variables are not inherited. Only a short safe whitelist passes.
+    push(&mut args, "--clearenv");
     for (k, v) in [
         ("HOME", home.to_string_lossy().into_owned()),
         ("GUARD", "1".into()),
@@ -124,6 +126,28 @@ pub fn plan(
         push(&mut args, "--setenv");
         push(&mut args, k);
         push(&mut args, &v);
+    }
+    let mut passed_rustup = false;
+    for k in ["PATH", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ"] {
+        if let Ok(v) = std::env::var(k) {
+            push(&mut args, "--setenv");
+            push(&mut args, k);
+            push(&mut args, &v);
+        }
+    }
+    if let Ok(v) = std::env::var("RUSTUP_HOME") {
+        push(&mut args, "--setenv");
+        push(&mut args, "RUSTUP_HOME");
+        push(&mut args, &v);
+        passed_rustup = true;
+    }
+    if !passed_rustup && let Ok(host_home) = std::env::var("HOME") {
+        let p = format!("{host_home}/.rustup");
+        if Path::new(&p).is_dir() {
+            push(&mut args, "--setenv");
+            push(&mut args, "RUSTUP_HOME");
+            push(&mut args, &p);
+        }
     }
     for k in [
         "SSH_AUTH_SOCK",
@@ -213,7 +237,9 @@ pub fn plan(
     }
     writable_dirs.push(PathBuf::from("/dev"));
     writable_dirs.push(PathBuf::from("/dev/shm"));
-    writable_dirs.push(project.clone());
+    if !policy.writable().is_empty() {
+        writable_dirs.push(project.clone());
+    }
 
     let mut placeholders: Vec<PathBuf> = Vec::new();
     let profile = agent.map(|a| a.to_ascii_lowercase()).unwrap_or_default();
@@ -307,7 +333,10 @@ pub fn plan(
     // Project: writable (or narrowed by policy writable list; Landlock is the
     // hard wall, this bind keeps normal tools working).
     let ps = project.to_string_lossy().into_owned();
-    if policy.writable().iter().any(|w| w == ".") {
+    if policy.writable().is_empty() {
+        // Expose the project read-only (it may live under the /tmp tmpfs).
+        add(&mut args, &["--ro-bind".into(), ps.clone(), ps.clone()][..]);
+    } else if policy.writable().iter().any(|w| w == ".") {
         add(&mut args, &["--bind".into(), ps.clone(), ps.clone()][..]);
     } else {
         for w in policy.writable() {
@@ -328,33 +357,37 @@ pub fn plan(
 
     // Protected project files: read-only copies of what exists, and empty
     // masks over what is missing (so an attacker cannot create a hook file).
-    let mut protected_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    for pat in policy.protected() {
-        for p in resolve_protected(&project, pat)? {
-            protected_paths.insert(p);
-        }
-    }
-    // Drop paths beneath an already protected directory.
-    let mut kept: Vec<PathBuf> = Vec::new();
-    for p in protected_paths {
-        if kept
-            .iter()
-            .any(|k| k.is_dir() && p.starts_with(k) && p != *k)
-        {
-            continue;
-        }
-        if let Some(s) = p.to_str() {
-            if fs::symlink_metadata(&p).is_ok() {
-                add(
-                    &mut args,
-                    &["--ro-bind".into(), s.to_string(), s.to_string()][..],
-                );
-            } else {
-                let is_dir = looks_like_dir_pattern(&p, &project);
-                protect_missing(&mut args, &mut placeholders, &p, &empty_dir, is_dir);
+    // When the whole project is read-only, the mount already protects them
+    // and there is no writable mountpoint to place a mask over.
+    if !policy.writable().is_empty() {
+        let mut protected_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for pat in policy.protected() {
+            for p in resolve_protected(&project, pat)? {
+                protected_paths.insert(p);
             }
         }
-        kept.push(p);
+        // Drop paths beneath an already protected directory.
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for p in protected_paths {
+            if kept
+                .iter()
+                .any(|k| k.is_dir() && p.starts_with(k) && p != *k)
+            {
+                continue;
+            }
+            if let Some(s) = p.to_str() {
+                if fs::symlink_metadata(&p).is_ok() {
+                    add(
+                        &mut args,
+                        &["--ro-bind".into(), s.to_string(), s.to_string()][..],
+                    );
+                } else {
+                    let is_dir = looks_like_dir_pattern(&p, &project);
+                    protect_missing(&mut args, &mut placeholders, &p, &empty_dir, is_dir);
+                }
+            }
+            kept.push(p);
+        }
     }
 
     // The proxy Unix socket folder.
@@ -646,6 +679,34 @@ mod tests {
                 && a.contains(&format!("--ro-bind {} /run/guard", sock.display()))
         );
         assert!(!a.contains("--new-session"));
+        assert!(a.contains("--clearenv"), "{a}");
+        // Only the short safe whitelist is passed; random host env vars are not.
+        let allowed = [
+            "HOME",
+            "GUARD",
+            "USER",
+            "LOGNAME",
+            "PATH",
+            "TERM",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TZ",
+            "RUSTUP_HOME",
+        ];
+        let mut i = 0;
+        while i < plan.args.len() {
+            if plan.args[i] == "--setenv" && i + 1 < plan.args.len() {
+                let key = &plan.args[i + 1];
+                assert!(
+                    allowed.contains(&key.as_str()) || key.starts_with("GUARD_SECRET_"),
+                    "unexpected env passed into box: {key}"
+                );
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
         assert!(plan.writable_dirs.contains(&project));
         // .claude/settings.json did not exist, so it is masked (not created on host).
         let missing = project.join(".claude/settings.json");

@@ -5,3 +5,4 @@
 - Step 3 adds project snapshots, `guard undo`, `guard history`, `guard restore` and A14 (every file of a deleted folder comes back).
 - Step 4 adds `guard test` with 30 attacks, 30 normal tasks, readable case files and a score that explains every miss.
 - Step 5 adds secrets swap: encrypted store, `guard secret`, in-box stand-ins, TLS opening only for listed secret hosts with a CA trusted only inside the box.
+- Step 6 adds approval questions (once/always for this project/never, exact rules, 10-minute timeout, 3-yes confirmation), taint after external reads, risky-command approvals via seccomp user notification, MCP checks/pinning (`guard test --mcp`), and a clean box environment.

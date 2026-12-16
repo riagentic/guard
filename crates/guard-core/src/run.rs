@@ -1,12 +1,14 @@
 //! One guarded session: proxy on a Unix socket, bwrap box, relay, diff and
 //! the recorder callback.
 
+use crate::approval::{ApprovalService, ApprovalSocket, Approver};
 use crate::boxargs::{self, BoxDirs};
 use crate::canary;
 use crate::diff::{self, Diff};
 use crate::policy::{Policy, Verdict};
 use crate::proxy::{self, DecisionEvent, ProxyConfig};
 use crate::secret_scan::Scanner;
+use crate::secrets::SecretSet;
 use crate::snapshot;
 use crate::util::TempDir;
 use std::collections::HashSet;
@@ -18,6 +20,15 @@ use std::time::Duration;
 pub trait Recorder {
     fn start(&mut self, agent: &str, project: &str) -> Result<(), String>;
     fn connect(&mut self, host: &str, verdict: &str, rule: &str) -> Result<(), String>;
+    fn decide(
+        &mut self,
+        _action: &str,
+        _verdict: &str,
+        _rule: &str,
+        _detail: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn finish(&mut self, code: i32, changed_files: &[String], snapshot: &str)
     -> Result<(), String>;
 }
@@ -28,6 +39,10 @@ pub struct RunOptions {
     pub agent: Vec<String>,
     /// Folder where per-project snapshots are stored; `None` disables undo.
     pub snapshot_root: Option<PathBuf>,
+    /// Folder where per-project approval rules are stored; `None` keeps them
+    /// in memory for this session only.
+    pub approvals_root: Option<PathBuf>,
+    pub approver: Arc<dyn Approver>,
 }
 
 pub struct RunResult {
@@ -71,6 +86,14 @@ pub fn execute(
     std::fs::create_dir_all(&empty_dir).map_err(|e| format!("guard: {e}"))?;
     let socket_path = socket_dir.join("proxy.sock");
     let canaries = vec![canary::generate().map_err(|e| format!("guard: {e}"))?];
+    let approvals = Arc::new(
+        ApprovalService::new(
+            &project,
+            opts.approvals_root.as_deref(),
+            opts.approver.clone(),
+        )
+        .map_err(|e| format!("guard: approvals (fail closed): {e}"))?,
+    );
 
     let plan = boxargs::plan(
         policy,
@@ -84,6 +107,17 @@ pub fn execute(
         },
         &canaries,
     )?;
+
+    let approval_socket_path = socket_dir.join("approve.sock");
+    let _approval_socket = match ApprovalSocket::start(&approval_socket_path, approvals.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            boxargs::cleanup_placeholders(&plan.placeholders);
+            return Err(format!(
+                "guard: approval channel failed to start (fail closed): {e}"
+            ));
+        }
+    };
 
     // Snapshot the project before the agent starts. If this fails, do not
     // run the agent without undo cover (fail closed).
@@ -120,6 +154,7 @@ pub fn execute(
         ProxyConfig {
             secrets: secrets.clone(),
             extra_roots_der: Vec::new(),
+            approvals: Some(approvals.clone()),
         },
     ) {
         Ok(p) => p,
@@ -140,6 +175,8 @@ pub fn execute(
         "__relay".into(),
         "--socket".into(),
         "/run/guard/proxy.sock".into(),
+        "--approve-socket".into(),
+        "/run/guard/approve.sock".into(),
     ];
     for w in &plan.writable_dirs {
         command.push("--allow-write".into());
@@ -190,7 +227,9 @@ pub fn execute(
                     .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
             }
             Ok(None) => {
-                if let Err(e) = drain_events(&events, recorder, &mut seen) {
+                let res = drain_events(&events, recorder, &mut seen)
+                    .and_then(|_| drain_approvals(&approvals, recorder, &secrets));
+                if let Err(e) = res {
                     stop_reason = Some(e);
                     let _ = child.kill();
                     let _ = child.wait();
@@ -207,6 +246,11 @@ pub fn execute(
         }
     };
     if let Err(e) = drain_events(&events, recorder, &mut seen)
+        && stop_reason.is_none()
+    {
+        stop_reason = Some(e);
+    }
+    if let Err(e) = drain_approvals(&approvals, recorder, &secrets)
         && stop_reason.is_none()
     {
         stop_reason = Some(e);
@@ -241,6 +285,24 @@ pub fn execute(
         return Err(e);
     }
     Ok(RunResult { code, diff: d })
+}
+
+fn drain_approvals(
+    approvals: &ApprovalService,
+    recorder: &mut dyn Recorder,
+    secrets: &SecretSet,
+) -> Result<(), String> {
+    for e in approvals.drain_events() {
+        let verdict = if e.allowed() { "allow" } else { "block" };
+        let action = format!("ask:{}", e.kind);
+        let rule = format!("approval:{}", e.kind);
+        let detail = secrets.redact(&format!(
+            "[{} risk] {} -> {} ({})",
+            e.risk, e.action, e.answer, e.detail
+        ));
+        recorder.decide(&action, verdict, &rule, &detail)?;
+    }
+    Ok(())
 }
 
 fn drain_events(

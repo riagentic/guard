@@ -460,6 +460,13 @@ impl Policy {
     /// True when the host was matched by an exact or explicit CIDR allow entry
     /// (never a wildcard). Used to let explicit literal-IP exceptions (e.g. a
     /// local test server) through the SSRF guard; wildcards never bypass it.
+    /// Return a policy whose project mount is read-only (used by
+    /// `guard test --mcp` so an untrusted MCP server cannot change the project).
+    pub fn with_read_only_project(mut self) -> Self {
+        self.writable.clear();
+        self
+    }
+
     pub fn allowed_exact(&self, host: &str) -> bool {
         let host = match normalize_host(host) {
             Ok(h) => h,
@@ -470,6 +477,19 @@ impl Policy {
             .any(|p| !p.contains('*') && matches_pattern(p, &host))
             && !self.block.iter().any(|p| matches_pattern(p, &host))
             && !self.ask.iter().any(|p| matches_pattern(p, &host))
+    }
+
+    /// True when an exact (or explicit CIDR) allow entry names this host,
+    /// ignoring ask rules that are handled by approval. Used only for the
+    /// literal-IP exception to the SSRF guard.
+    pub fn explicitly_allowed(&self, host: &str) -> bool {
+        let host = match normalize_host(host) {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+        self.allow
+            .iter()
+            .any(|p| !p.contains('*') && matches_pattern(p, &host))
     }
 
     /// A block/ask rule matching a resolved IP address overrides a host allow.

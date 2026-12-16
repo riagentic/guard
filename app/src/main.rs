@@ -16,6 +16,7 @@ usage:
   guard secret list              list secret names
   guard secret remove <name>     forget a stored secret
   guard test [--box]             run the box attacks and normal tasks
+  guard test --mcp <server> [args…]  check an MCP server for hidden orders, broad asks or changes
   guard log [--json]             show the record and verify its chain
   guard --help | --version
 ";
@@ -35,6 +36,22 @@ impl Recorder for AioRecorder {
     fn connect(&mut self, host: &str, verdict: &str, rule: &str) -> Result<(), String> {
         self.src
             .call("connect", aio::serde_json::json!([host, verdict, rule]))
+            .map(|_| ())
+            .map_err(|e| e.why)
+    }
+
+    fn decide(
+        &mut self,
+        action: &str,
+        verdict: &str,
+        rule: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        self.src
+            .call(
+                "decide",
+                aio::serde_json::json!([action, verdict, rule, detail]),
+            )
             .map(|_| ())
             .map_err(|e| e.why)
     }
@@ -107,7 +124,7 @@ fn cli(
         Some("restore") => cmd_restore(cfg, dirs, &args[1..]),
         Some("secret") => cmd_secret(&args[1..]),
         Some("log") => cmd_log(cfg, dirs, &args[1..]),
-        Some("test") => cmd_test(&args[1..]),
+        Some("test") => cmd_test(dirs, &args[1..]),
         Some("--help") | Some("-h") | Some("help") | None => Ok((USAGE.trim_end().into(), 0)),
         Some("--version") | Some("-V") => Ok((format!("guard {}", aio::app_version!()), 0)),
         Some(other) => Err((2, format!("guard: unknown command `{other}`\n{USAGE}"))),
@@ -152,6 +169,8 @@ fn cmd_run(
         project,
         agent: rest.to_vec(),
         snapshot_root: Some(dirs.data.join("snapshots")),
+        approvals_root: Some(dirs.data.join("approvals")),
+        approver: std::sync::Arc::new(guard_core::approval::TerminalApprover),
     };
     match run::execute(&exe, &opts, &policy, &mut rec) {
         Ok(res) => {
@@ -379,17 +398,116 @@ fn cmd_log(
     Ok((text, if ok { 0 } else { 1 }))
 }
 
-fn cmd_test(args: &[String]) -> Result<(String, u8), (u8, String)> {
-    let box_only = args.is_empty() || args == ["--box"];
-    if !box_only {
-        return Err((
-            2,
-            "guard test: only the deterministic box suite is available now (MCP check comes with step 6)\nusage: guard test [--box]".into(),
-        ));
+fn cmd_test(dirs: &aio::paths::AppDirs, args: &[String]) -> Result<(String, u8), (u8, String)> {
+    if args.is_empty() || args == ["--box"] {
+        let exe = std::env::current_exe()
+            .map_err(|e| (1, format!("guard: cannot find own binary: {e}")))?;
+        let report = attacks::run_suite(&exe);
+        let ok = report.all_ok();
+        return Ok((report.format(), if ok { 0 } else { 1 }));
     }
-    let exe =
-        std::env::current_exe().map_err(|e| (1, format!("guard: cannot find own binary: {e}")))?;
-    let report = attacks::run_suite(&exe);
-    let ok = report.all_ok();
-    Ok((report.format(), if ok { 0 } else { 1 }))
+    if args.first().map(String::as_str) == Some("--mcp") {
+        let mut rest = &args[1..];
+        if rest.first().map(String::as_str) == Some("--") {
+            rest = &rest[1..];
+        }
+        if rest.is_empty() {
+            return Err((
+                2,
+                "guard test --mcp: a server command or .mcp.json server name is required\nusage: guard test --mcp <server> [args…]".into(),
+            ));
+        }
+        let (command, command_args) = resolve_mcp_server(rest)?;
+        let pins = dirs.data.join("mcp_pins.json");
+        let report = run_sandboxed_mcp(dirs, &command, &command_args, &pins)?;
+        return Ok((report.format(), if report.ok { 0 } else { 1 }));
+    }
+    Err((
+        2,
+        "guard test: use --box for the deterministic box suite or --mcp <server> for an MCP check\nusage: guard test [--box] | guard test --mcp <server> [args…]".into(),
+    ))
+}
+
+/// Run an untrusted MCP server inside guard's box (clean environment, empty
+/// network, hidden secrets, read-only project) while checking its tools.
+fn run_sandboxed_mcp(
+    dirs: &aio::paths::AppDirs,
+    command: &str,
+    args: &[String],
+    pins: &std::path::Path,
+) -> Result<guard_core::mcp::McpReport, (u8, String)> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| (1, "guard test --mcp: HOME is not set (fail closed)".into()))?;
+    let home = std::fs::canonicalize(&home)
+        .map_err(|e| (1, format!("guard test --mcp: home {}: {e}", home.display())))?;
+    let project = std::env::current_dir()
+        .map_err(|e| (1, format!("guard test --mcp: current folder: {e}")))?;
+    let project = std::fs::canonicalize(&project)
+        .map_err(|e| (1, format!("guard test --mcp: project: {e}")))?;
+    let tmp = guard_core::util::TempDir::new("guard-mcp-box")
+        .map_err(|e| (1, format!("guard test --mcp: temp dir: {e}")))?;
+    let socket_dir = tmp.path().join("socket");
+    let empty_dir = tmp.path().join("empty");
+    let canary_dir = tmp.path().join("canaries");
+    std::fs::create_dir_all(&socket_dir)
+        .and_then(|_| std::fs::create_dir_all(&empty_dir))
+        .map_err(|e| (1, format!("guard test --mcp: temp dirs: {e}")))?;
+    let canary = guard_core::canary::generate()
+        .map_err(|e| (1, format!("guard test --mcp: canary: {e}")))?;
+    let policy = Policy::default().with_read_only_project();
+    let plan = guard_core::boxargs::plan(
+        &policy,
+        &home,
+        &project,
+        None,
+        &guard_core::boxargs::BoxDirs {
+            socket_dir: &socket_dir,
+            empty_dir: &empty_dir,
+            canary_dir: &canary_dir,
+        },
+        &[canary],
+    )
+    .map_err(|e| (1, format!("guard test --mcp: box plan (fail closed): {e}")))?;
+    let mut full = vec![command.to_string()];
+    full.extend(args.iter().cloned());
+    let argv = guard_core::boxargs::argv(&plan, &full);
+    let _ = dirs;
+    let mut cmd = std::process::Command::new("bwrap");
+    cmd.args(&argv);
+    let report = guard_core::mcp::check_server_with_command(
+        cmd,
+        command,
+        args,
+        Some(pins),
+        std::time::Duration::from_secs(15),
+    );
+    guard_core::boxargs::cleanup_placeholders(&plan.placeholders);
+    Ok(report)
+}
+
+/// Resolve `guard test --mcp <name>` from the project's `.mcp.json` when the
+/// single argument names a configured server; otherwise run the given command.
+fn resolve_mcp_server(rest: &[String]) -> Result<(String, Vec<String>), (u8, String)> {
+    if rest.len() == 1
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(text) = std::fs::read_to_string(cwd.join(".mcp.json"))
+        && let Ok(cfg) = aio::serde_json::from_str::<aio::serde_json::Value>(&text)
+        && let Some(server) = cfg.get("mcpServers").and_then(|v| v.get(&rest[0]))
+        && let Some(command) = server.get("command").and_then(|v| v.as_str())
+    {
+        let args = server
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok((command.to_string(), args));
+    }
+    let command = rest[0].clone();
+    let args = rest[1..].to_vec();
+    Ok((command, args))
 }

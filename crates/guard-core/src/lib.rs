@@ -4,10 +4,13 @@
 //! in-box relay, project diffs, the record hash chain, and the box attack
 //! suite.
 
+pub mod approval;
 pub mod attacks;
 pub mod boxargs;
 pub mod canary;
+pub mod command;
 pub mod diff;
+pub mod mcp;
 pub mod policy;
 pub mod proxy;
 pub mod record;
@@ -17,4 +20,5 @@ pub mod secret_paths;
 pub mod secret_scan;
 pub mod secrets;
 pub mod snapshot;
+pub mod taint;
 pub mod util;
