@@ -54,9 +54,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          repo="$GITHUB_REPOSITORY"
+          if gh release view "$GITHUB_REF_NAME" -R "$repo" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* -R "$repo" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* \
+            gh release create "$GITHUB_REF_NAME" dist/* -R "$repo" \
               --title "guard $GITHUB_REF_NAME" --generate-notes
           fi
