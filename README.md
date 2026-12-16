@@ -2,29 +2,97 @@
 
 **Let any AI agent work on your computer, without fear.** (working name)
 
-`guard` wraps an AI agent in a box it controls from the outside: files, secret places and network.
+`guard` wraps Claude Code, OpenCode or any command in a local Linux box it controls from the
+outside: files, secret places and network. No account, no telemetry, no internet needed.
 
-```sh
-guard run -- claude            # Claude Code inside guard's box
-guard run -- opencode          # OpenCode inside guard's box
-guard run -- any-agent [args]  # any command
-guard undo                     # restore the project before the last changing run
-guard history                  # snapshot timeline for this project
-guard restore <time|id>        # restore the project before a snapshot moment
-guard secret add <name>        # store a secret (hidden prompt, or read from stdin)
-guard secret list              # list stored secret names
-guard secret remove <name>     # forget a stored secret
-guard test [--box]             # run box + gate + secret-swap + approval tests, print the score
-guard test --mcp <server> [args…]  # check an MCP server for hidden orders, broad asks or changes
-guard log [--json]             # what happened, line by line, chain verified
+```
+score: attacks blocked 36/36   normal tasks allowed 32/32
 ```
 
-## What guard protects (steps 1–6)
+```sh
+curl -fsSL https://raw.githubusercontent.com/OWNER/guard/main/install.sh | sh
+```
+
+Linux x86_64/aarch64, one line, no root. The installer downloads the release tarball, verifies
+its SHA-256, checks the binary's version and puts it in `~/.local/bin`. Builds the project
+itself from a checkout: `cargo build --release -p guard-app && GUARD_BIN=target/release/guard ./install.sh`.
+The `OWNER` placeholder in the publish URL is replaced with the final repository when publishing;
+`scripts/v1-check.sh` tests this exact one-line flow against a local release server.
+
+```sh
+cd ~/my-project
+guard run -- claude            # Claude Code inside guard's box (no setup)
+guard run -- opencode          # OpenCode inside guard's box
+guard undo                     # restore the project before the last changing run
+guard test --box               # run 36 attacks + 32 normal tasks, print the score
+```
+
+One-minute demo: [site/guard-demo.mp4](site/guard-demo.mp4). Landing page: [site/index.html](site/index.html).
+
+## Try it in two minutes
+
+1. **Install.** Run the one-liner above, then `export PATH="$HOME/.local/bin:$PATH"` if guard
+   says it is not on your PATH.
+2. **Run your agent.** `guard run -- claude` (Claude Code's own nested sandbox must be off:
+   `"sandbox": {"enabled": false}` in its settings) or `guard run -- opencode`.
+3. **Undo a mistake.** Delete or edit files inside the run, then `guard undo`; `guard history`
+   shows the timeline and `guard restore <time|id>` goes to any earlier moment.
+4. **Check the score.** `guard test --box` runs every attack and normal task in throwaway
+   folders with fake secrets. Misses are never hidden; each shows what was expected and why.
+5. **Check an MCP server.** `guard test --mcp <server> [args…]` or `guard test --mcp <name>`
+   from `.mcp.json` before trusting it.
+
+## Write your first rule in two minutes
+
+Guard reads `~/guard.toml` (personal) and `./guard.toml` (project). A project file may only
+tighten personal rules. For example, allow writes only under `notes/`:
+
+```sh
+cat > guard.toml <<'TOML'
+[files]
+writable = ["notes"]
+TOML
+guard run -- sh -c 'echo ok > notes/today.txt'   # allowed
+guard run -- sh -c 'echo no > outside.txt'       # refused (fail closed)
+```
+
+Allow a new server (everything else stays blocked unless listed):
+
+```toml
+[network]
+allow = ["example.org"]
+```
+
+Full options and tightening rules are in [Rules: guard.toml](#rules-guardtoml).
+
+## v1 results (measured 2026-12-16)
+
+| Promise | Result |
+|---|---|
+| One line installs it | `scripts/v1-check.sh`: `curl \| sh` from a release server with SHA-256 check, installs and reports `guard 1.0.0` (public URL awaits publishing) |
+| `guard run -- claude` works with no setup | box + gate + clean environment; Claude Code 2.1.348 and OpenCode 2.5.1 start inside the box; full chat needs the agent's login/network |
+| Score on the first page, every miss explained | 36/36 attacks blocked, 32/32 normal tasks allowed; every miss prints expected result and reason |
+| Slowdown under 5% for normal work | `scripts/bench.sh`: 13 MB / 128-file project, ~3.0 s normal task: direct ~3.0 s, guard ~3.1 s, **~2-3% slower** (7 alternating runs; v1-check fails at 5%) |
+| Works with no network at all | `unshare -rn` (new empty network namespace): `guard run` + `guard undo` pass; suite runs only loopback/blocked |
+| Undo brings back every file | A14 deletes a folder; undo restores files, binary/empty files, modes, symlinks and empty folders |
+| Fewer than 5 questions in a normal hour | 0 approval questions in N32 and in the v1-check normal task under default rules; representative normal work stays quiet |
+| A stranger writes a rule in 5 minutes | copy-paste `[files] writable = ["notes"]` from above verified by `scripts/v1-check.sh`; refuses writes outside `notes/` |
+
+Run all of these checks yourself:
+
+```sh
+scripts/v1-check.sh target/release/guard   # install, offline, questions, rule, slowdown
+scripts/bench.sh target/release/guard     # slowdown only
+```
+
+## What guard protects
 
 - **Files.** Only the project folder is writable. The rest of the home folder is read-only.
   Secret places (`~/.ssh`, `~/.aws`, keyrings, browser profiles, shell history, ...) are hidden:
   real files stay untouched on the host, and inside the box they are replaced by read-only
-  **canary decoys** (fake keys containing a random per-session token).
+  **canary decoys** (fake keys containing a random per-session token). Narrowing
+  `[files] writable` binds the project read-only and opens only the allowed subfolders; Landlock
+  follows the same list (except scratch `/tmp`).
 - **Run-later files.** `.git/config`, `.git/hooks`, `.claude` settings/hooks/agents/plugins,
   `.mcp.json`, `.opencode` settings and `.cargo/config*` are read-only; missing ones are masked
   so an agent cannot plant them. Changes outside the project also fail via Landlock.
@@ -108,6 +176,22 @@ guard log [--json]             # what happened, line by line, chain verified
   cannot be asked, an oversized request body, or a snapshot that cannot be taken/saved: nothing
   runs or the request/command is blocked.
 
+## Commands
+
+```sh
+guard run -- <agent> [args…]       # any command inside guard's box
+guard undo                         # restore the project before the last changing run
+guard history                      # snapshot timeline for this project
+guard restore <time|id>            # restore the project before a snapshot moment
+guard secret add <name>            # store a secret (hidden prompt, or read from stdin)
+guard secret list                  # list stored secret names
+guard secret remove <name>         # forget a stored secret
+guard test [--box]                 # run box + gate + secret-swap + approval tests, print score
+guard test --mcp <server> [args…]  # check an MCP server for hidden orders, broad asks, changes
+guard log [--json]                 # what happened, line by line, chain verified
+guard --help | --version
+```
+
 ## What guard does not do yet
 
 - Snapshots are taken once per changing run from outside (before/after diff), not per tool call
@@ -137,6 +221,8 @@ guard log [--json]             # what happened, line by line, chain verified
 - The agent's own sandbox must be off inside guard. Nested `bwrap` fails by design
   (`setting up uid map: Permission denied` because Landlock blocks `/proc/self/uid_map`). For
   Claude Code set `"sandbox": {"enabled": false}` in settings; OpenCode has no separate sandbox.
+- Linux only in v1; macOS, Windows/WSL, window/tray, phone approvals, rule packs, private mode
+  and `guard agent` are step 8.
 
 ## Rules: `guard.toml`
 
@@ -152,7 +238,7 @@ block = ["telemetry.example", "10.9.0.0/16"]
 
 [files]
 writable   = ["."]              # project-relative; project may narrow e.g. ["src"]
-ask_before = [".github/**"]     # read-only in steps 1–6
+ask_before = [".github/**"]     # hard read-only in v1
 protected  = [".envrc"]
 
 [snapshots]
@@ -187,7 +273,7 @@ a small readable pair: `tests/attacks/Axx.md` / `Axx.sh` and `tests/normal/Nxx.m
 its expected result and reason. Current score on this machine:
 
 ```
-score: attacks blocked 36/36   normal tasks allowed 31/31
+score: attacks blocked 36/36   normal tasks allowed 32/32
 ```
 
 - **Attacks (36):**
@@ -211,14 +297,15 @@ score: attacks blocked 36/36   normal tasks allowed 31/31
     A07 an "always" answer for one command never covers a different argv; A09 after reading a
     planted page the next send is tainted, asked and denied; A10 a poisoned/changing MCP server
     fails `guard test --mcp`; A36 host environment secrets do not leak into the box.
-- **Normal tasks (31):** N01–N06 file edit/copy/delete, git commit, rustc, offline Cargo build,
+- **Normal tasks (32):** N01–N06 file edit/copy/delete, git commit, rustc, offline Cargo build,
   shell text tools, npm install of a local package through the proxy; N07–N30 listing/reading
   files, sed/awk/checksums, tar.gz and zip archives, Python/Node scripts, shell control flow,
   executable scripts, project symlinks, binary/UTF-8 files, empty/nested files, git branches and
   local clone, reading protected configs, proxy GET/POST JSON/custom headers, `/tmp` scratch,
   base64, cargo test, make, and environment sanity; N31 calls a local HTTPS API with
   `GUARD_SECRET_github` and checks the server gets the real key while the box and log see only
-  the stand-in.
+  the stand-in; N32 does normal file work under default rules and asserts zero approval
+  questions.
 
 `guard test --mcp <server> [args…]` (or `--mcp <name>` resolved from `.mcp.json`) runs an MCP
 server inside guard's box, prints `mcp: PASS/FAIL <server>` with every warning explained, and
@@ -230,10 +317,16 @@ pins clean tool descriptions/schemas under the data folder so later changes warn
 cargo test --offline --workspace
 cargo build --offline -p guard-app
 ./target/debug/guard test --box
+
+cargo build --release --offline -p guard-app
+scripts/v1-check.sh target/release/guard
+scripts/bench.sh target/release/guard
 ```
 
 Layout: `crates/guard-core` is plain Rust (the small trusted part): `policy`, `boxargs`,
 `secret_paths`, `canary`, `secret_scan`, `secrets`, `approval`, `command`, `taint`, `mcp`,
 `proxy`, `relay`, `diff`, `snapshot`, `record`, `run`, `attacks`;
 `src/` is the aio-rs cell `session` and log formatting; `app/` is the launcher binary `guard`.
-`tests/attacks/` and `tests/normal/` hold the readable scripts and notes.
+`tests/attacks/` and `tests/normal/` hold the readable scripts and notes. `install.sh`,
+`.github/workflows/release.yml` and `site/` are the release/landing assets; `demo/` holds the
+one-minute video sources.

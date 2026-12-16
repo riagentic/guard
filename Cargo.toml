@@ -12,7 +12,7 @@ aio-shell = { package = "aio-rs-shell", version = "0.7.2", default-features = fa
 
 [package]
 name = "guard"
-version = "0.1.0"
+version = "1.0.0"
 edition.workspace = true
 publish.workspace = true
 

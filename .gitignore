@@ -2,3 +2,4 @@
 /app/target
 /dist
 *.log
+__pycache__/

@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>guard — let any AI agent work on your computer, without fear</title>
+<meta name="description" content="guard wraps any AI coding agent in a local Linux box: project-only writes, secret hiding and swapping, an undo button, a network gate, clear approvals and a score you can run yourself.">
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #121a30;
+    --panel-2: #17213c;
+    --line: #273454;
+    --text: #e8edf8;
+    --muted: #9aa8c7;
+    --accent: #66e0b8;
+    --accent-2: #7db4ff;
+    --warn: #ffd479;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: radial-gradient(1100px 620px at 75% -10%, #1b2d57 0%, var(--bg) 55%);
+    color: var(--text);
+    font: 16px/1.6 var(--sans);
+  }
+  a { color: var(--accent-2); }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  header { padding: 26px 0 6px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 750; font-size: 20px; letter-spacing: -0.02em; }
+  .mark { width: 30px; height: 30px; border-radius: 9px; background: linear-gradient(135deg, var(--accent), var(--accent-2)); display: grid; place-items: center; color: #081020; font-weight: 900; }
+  nav { display: flex; gap: 18px; flex-wrap: wrap; font-size: 14px; }
+  nav a { color: var(--muted); text-decoration: none; }
+  nav a:hover { color: var(--text); }
+  .hero { padding: 70px 0 38px; display: grid; grid-template-columns: 1.3fr 0.9fr; gap: 42px; align-items: center; }
+  .eyebrow { color: var(--accent); font-weight: 700; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; }
+  h1 { font-size: clamp(36px, 5vw, 62px); line-height: 1.04; letter-spacing: -0.045em; margin: 12px 0 18px; }
+  .lead { color: var(--muted); font-size: 19px; max-width: 620px; margin: 0 0 26px; }
+  .install-box { display: flex; align-items: center; gap: 10px; background: #080d1b; border: 1px solid var(--line); border-radius: 12px; padding: 13px 14px; max-width: 720px; }
+  .install-box code { overflow-x: auto; white-space: nowrap; font: 13.5px/1.4 var(--mono); color: #d9e6ff; flex: 1; }
+  button.copy { border: 1px solid var(--line); background: var(--panel-2); color: var(--text); border-radius: 8px; padding: 7px 10px; cursor: pointer; font: 600 12px var(--sans); }
+  button.copy:hover { border-color: var(--accent); color: var(--accent); }
+  .sub { color: var(--muted); font-size: 13.5px; margin: 11px 0 0; }
+  .score-card { background: linear-gradient(180deg, var(--panel-2), var(--panel)); border: 1px solid var(--line); border-radius: 18px; padding: 24px; box-shadow: 0 20px 60px rgba(0,0,0,0.25); }
+  .score-card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.09em; font-weight: 700; }
+  .big-score { display: flex; gap: 12px; margin: 14px 0 16px; }
+  .metric { flex: 1; background: #0b1225; border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+  .metric b { display: block; font-size: 30px; letter-spacing: -0.04em; color: var(--accent); line-height: 1.1; }
+  .metric span { color: var(--muted); font-size: 12.5px; }
+  .score-card ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; color: var(--muted); font-size: 14px; }
+  .score-card li::before { content: "✓"; color: var(--accent); margin-right: 8px; font-weight: 700; }
+  .btns { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 22px; }
+  .btn { display: inline-block; text-decoration: none; border-radius: 10px; padding: 11px 15px; font-weight: 700; font-size: 14px; border: 1px solid var(--line); color: var(--text); background: var(--panel); }
+  .btn.primary { background: var(--accent); color: #07110f; border-color: transparent; }
+  section { padding: 46px 0; }
+  h2 { font-size: 28px; letter-spacing: -0.03em; margin: 0 0 10px; }
+  .section-lead { color: var(--muted); max-width: 740px; margin: 0 0 26px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  .card h3 { margin: 0 0 7px; font-size: 16px; }
+  .card p { margin: 0; color: var(--muted); font-size: 14px; }
+  .card .ico { font-size: 20px; margin-bottom: 10px; }
+  .video-wrap { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 10px; }
+  video { width: 100%; display: block; border-radius: 10px; background: #060a15; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+  pre { background: #080d1b; border: 1px solid var(--line); border-radius: 12px; padding: 16px; overflow-x: auto; font: 13px/1.55 var(--mono); color: #d9e6ff; margin: 0; }
+  .muted { color: var(--muted); }
+  .limits { background: #10162a; border: 1px solid #3b3352; border-radius: 14px; padding: 18px 22px; }
+  .limits ul { margin: 10px 0 0; padding-left: 20px; color: var(--muted); }
+  .limits li { margin: 5px 0; }
+  footer { border-top: 1px solid var(--line); margin-top: 26px; padding: 26px 0 44px; color: var(--muted); font-size: 13px; display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  @media (max-width: 820px) {
+    .hero { grid-template-columns: 1fr; padding-top: 42px; }
+    .grid, .two-col { grid-template-columns: 1fr; }
+    nav { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand"><div class="mark">g</div> guard <span class="muted" style="font-weight:400;font-size:13px">working name</span></div>
+    <nav>
+      <a href="#demo">Demo</a>
+      <a href="#protects">What it protects</a>
+      <a href="#rules">Rules</a>
+      <a href="#limits">Limits</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero" style="padding-bottom:30px">
+      <div>
+        <div class="eyebrow">Local AI-agent safety wrapper for Linux</div>
+        <h1>Let any AI agent work on your computer, without fear.</h1>
+        <p class="lead">guard puts Claude Code, OpenCode or any command in a box it controls from the outside: files, secret places and network. One undo button, clear questions, and a score you can run yourself.</p>
+        <div class="install-box">
+          <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/OWNER/guard/main/install.sh | sh</code>
+          <button class="copy" id="copy-btn" type="button">Copy</button>
+        </div>
+        <p class="sub">Linux x86_64/aarch64 · one line · no root · no account · no telemetry · works offline</p>
+        <div class="btns">
+          <a class="btn primary" href="#demo">Watch the 1-minute demo</a>
+          <a class="btn" href="#rules">Write a rule in 2 minutes</a>
+        </div>
+      </div>
+      <aside class="score-card" aria-label="Score">
+        <div class="label">Score on this machine · run it yourself</div>
+        <div class="big-score">
+          <div class="metric"><b>36/36</b><span>attacks blocked</span></div>
+          <div class="metric"><b>32/32</b><span>normal tasks allowed</span></div>
+        </div>
+        <ul>
+          <li>~2-3% slowdown on a ~3 s normal task</li>
+          <li>Works with no network at all (new empty netns)</li>
+          <li>Undo restores every file, mode, symlink and folder</li>
+          <li>0 approval questions in normal work</li>
+          <li>Every miss prints its expected result and reason</li>
+        </ul>
+      </aside>
+    </section>
+
+    <section>
+      <h2>Five things that make it different</h2>
+      <p class="section-lead">Nothing to configure for the first run. Plain local code decides; no AI judge can be talked into a yes.</p>
+      <div class="grid">
+        <div class="card"><div class="ico">🔑</div><h3>Secrets swap</h3><p>The agent sees only stand-ins like <code>GUARD_SECRET_github</code>. The real key is placed in the request only for the servers you list, over HTTPS, and never appears in the box, log or snapshots.</p></div>
+        <div class="card"><div class="ico">⏪</div><h3>Undo anything</h3><p>A content-addressed snapshot before every changing run. One command takes the project back to any moment: files, folders, empty files, permissions and symlinks.</p></div>
+        <div class="card"><div class="ico">🌐</div><h3>Network gate</h3><p>Empty network namespace; all traffic leaves through guard's proxy. Allowed places only, the rest blocked or asked. Planted fake keys (canaries) catch theft attempts in outgoing data.</p></div>
+        <div class="card"><div class="ico">🙋</div><h3>Fewer, better questions</h3><p>Questions show the real action, risk, location and amount. Answers are once, always for this project, or never; ten minutes with no answer means no. After three similar yes answers guard offers a rule you confirm.</p></div>
+        <div class="card"><div class="ico">📊</div><h3>The score</h3><p><code>guard test --box</code> runs 36 attacks and 32 normal tasks in throwaway folders with fake secrets, never touching your home or the internet. Misses are never hidden.</p></div>
+        <div class="card"><div class="ico">🧩</div><h3>MCP check</h3><p><code>guard test --mcp</code> runs an untrusted MCP server inside the box and flags hidden orders, overly broad arguments and tools that change between calls; pins clean tools and warns on later changes.</p></div>
+      </div>
+    </section>
+
+    <section id="demo">
+      <h2>One-minute demo</h2>
+      <p class="section-lead">Install, run the score, let an agent delete a folder, bring it back with one command, inspect the record.</p>
+      <div class="video-wrap">
+        <video controls preload="metadata" playsinline>
+          <source src="guard-demo.mp4" type="video/mp4">
+          <a href="guard-demo.mp4">Download the demo video</a>
+        </video>
+      </div>
+    </section>
+
+    <section id="protects">
+      <h2>What guard protects</h2>
+      <div class="grid">
+        <div class="card"><h3>Files and secrets</h3><p>Only the project is writable. <code>~/.ssh</code>, <code>~/.aws</code>, keyrings, browser profiles and shell history are hidden and replaced by read-only canary decoys. Run-later files (git hooks/config, agent settings, <code>.mcp.json</code>, <code>.cargo/config*</code>) are read-only and cannot be planted.</p></div>
+        <div class="card"><h3>Second wall</h3><p>Landlock writes only to the project and scratch; seccomp blocks ptrace, bpf, keyctl, io_uring and similar; rlimits cap core/file size/fds/memory; a new pid namespace hides host processes; <code>/run</code> masks sockets; the box environment is cleared.</p></div>
+        <div class="card"><h3>Taint after outside content</h3><p>Reading text from an external host (or opaque tunnel bytes) taints the session. Later outbound sends ask every time and saved "always" rules never bypass taint; package installs keep working because binary package responses do not taint.</p></div>
+        <div class="card"><h3>Risky commands ask</h3><p>A seccomp user-notification gate reads the real argv before exec. Global option values are skipped to find the true subcommand (<code>docker --log-level info run …</code> is <code>run</code>), unknown options fail safe to ask, and read-only report verbs are allowed.</p></div>
+        <div class="card"><h3>Chain-verified record</h3><p>Every start, network decision, approval, snapshot and finish is one hash-chained event. <code>guard log [--json]</code> verifies the chain; secrets are never written, host names and paths are.</p></div>
+        <div class="card"><h3>Fail closed</h3><p>Bad rules, a loosening project rule, missing bwrap, no proxy/approval socket, an oversized request, a risky command that cannot ask, or a snapshot that cannot be saved: nothing runs or the request is blocked.</p></div>
+      </div>
+    </section>
+
+    <section id="rules">
+      <h2>Write your first rule in two minutes</h2>
+      <div class="two-col">
+        <div>
+          <p class="section-lead" style="margin-bottom:14px"><code>~/guard.toml</code> is personal; <code>./guard.toml</code> is the project file and may only tighten it. Copy this to allow writes only under <code>notes/</code>:</p>
+          <pre>[files]
+writable = ["notes"]</pre>
+          <p class="muted" style="font-size:14px">Then <code>guard run -- sh -c 'echo ok &gt; notes/today.txt'</code> works and writing <code>outside.txt</code> is refused.</p>
+        </div>
+        <div>
+          <p class="section-lead" style="margin-bottom:14px">Allow one more server (everything else stays blocked unless listed):</p>
+          <pre>[network]
+allow = ["example.org"]
+ask   = ["github.com"]
+block = ["telemetry.example"]</pre>
+          <p class="muted" style="font-size:14px">Starter allowlist covers AI providers, package registries and GitHub. Project rules can add blocks/asks, narrow writable paths and protected patterns, never loosen personal rules.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="limits">
+      <h2>Limits, said openly</h2>
+      <div class="limits">
+        <ul>
+          <li>Linux only in v1. Snapshots are taken once per changing run from outside, not per tool call; <code>.git</code>, <code>target</code> and <code>node_modules</code> are not tracked, so git commits are not undone.</li>
+          <li>The agent's own login files stay visible because the agent needs them; only other secrets are hidden.</li>
+          <li>HTTPS to allowed hosts not listed in <code>[secrets.*] for</code> stays an opaque, address-checked tunnel. Canaries catch plaintext, URL/hostname and DNS leaks, not data hidden inside TLS to such a host.</li>
+          <li>Questions are terminal-only (<code>/dev/tty</code>); no terminal means never. Desktop window/notice approvals, phone approvals, rule packs, macOS and a built-in local agent are next.</li>
+          <li>Protected/run-later project files stay hard read-only (blocked, not approvable). No host services inside the box: localhost dev servers, host databases, Docker socket and git-over-SSH do not work; use HTTPS.</li>
+          <li>Claude Code's own nested sandbox must be off inside guard (<code>"sandbox": {"enabled": false}</code>); OpenCode has no separate sandbox. Full chat needs the agent's login and network access.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div><strong>guard</strong> · free and open source · local only · working name</div>
+    <div><a href="https://github.com/OWNER/guard">Source</a> · <a href="https://github.com/OWNER/guard/blob/main/README.md">Docs</a></div>
+  </footer>
+</div>
+<script>
+  const btn = document.getElementById('copy-btn');
+  const cmd = document.getElementById('install-cmd');
+  if (navigator.clipboard && btn && cmd) {
+    btn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(cmd.textContent.trim());
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+      } catch (_) {}
+    });
+  }
+</script>
+</body>
+</html>

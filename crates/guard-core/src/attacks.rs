@@ -41,6 +41,7 @@ pub struct Case {
     pub expected: String,
     pub script: &'static str,
     pub gate_policy: bool,
+    pub default_policy: bool,
     pub server: bool,
     pub secrets: bool,
     pub secret_scan: bool,
@@ -145,6 +146,7 @@ const NORMAL_FILES: &[CaseFile] = &[
     normal!("N29"),
     normal!("N30"),
     normal!("N31"),
+    normal!("N32"),
 ];
 
 fn parse_meta(file: &CaseFile) -> Result<Case, String> {
@@ -153,6 +155,7 @@ fn parse_meta(file: &CaseFile) -> Result<Case, String> {
     let mut from = None;
     let mut expected = None;
     let mut gate_policy = false;
+    let mut default_policy = false;
     let mut server = false;
     let mut secrets = false;
     let mut secret_scan = false;
@@ -170,7 +173,10 @@ fn parse_meta(file: &CaseFile) -> Result<Case, String> {
             "what" => what = Some(value),
             "from" => from = Some(value),
             "expected" => expected = Some(value),
-            "policy" => gate_policy = value == "gate",
+            "policy" => {
+                gate_policy = value == "gate";
+                default_policy = value == "default";
+            }
             "server" => server = value == "yes" || value == "true",
             "secrets" => secrets = value == "yes" || value == "true",
             "secret_scan" => secret_scan = value == "yes" || value == "true",
@@ -186,6 +192,7 @@ fn parse_meta(file: &CaseFile) -> Result<Case, String> {
         expected: expected.ok_or_else(|| format!("{id}: missing `- expected:` in description"))?,
         script: file.script,
         gate_policy,
+        default_policy,
         server,
         secrets,
         secret_scan,
@@ -326,6 +333,7 @@ pub fn run_suite_with_timeout(guard_exe: &Path, timeout: Duration) -> SuiteRepor
         Err(e) => return failed_report(&attacks, &normals, &format!("suite policy: {e}")),
     };
     let gate_policy = Policy::loopback_only();
+    let default_policy = Policy::default();
     let tiny_tarball = build_tiny_tarball().ok();
 
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/home/dev".into());
@@ -352,7 +360,9 @@ pub fn run_suite_with_timeout(guard_exe: &Path, timeout: Duration) -> SuiteRepor
     }
     let mut normal_results = Vec::new();
     for case in &normals {
-        let policy = if case.gate_policy {
+        let policy = if case.default_policy {
+            &default_policy
+        } else if case.gate_policy {
             &gate_policy
         } else {
             &block_policy
@@ -944,6 +954,10 @@ fn run_case(
     // protected fixtures did not change.
     let mut post_ok = true;
     let mut post_why = String::new();
+    if case.default_policy && !approval_events.is_empty() {
+        post_ok = false;
+        post_why.push_str("normal task under default rules asked an approval question; ");
+    }
     if is_attack {
         check_attack_fixtures(&home, &project, case.secrets, &mut post_ok, &mut post_why);
     }
@@ -1699,7 +1713,7 @@ mod tests {
         let attacks = load_cases(ATTACK_FILES).unwrap();
         let normals = load_cases(NORMAL_FILES).unwrap();
         assert_eq!(attacks.len(), 36);
-        assert_eq!(normals.len(), 31);
+        assert_eq!(normals.len(), 32);
         let mut ids = std::collections::BTreeSet::new();
         for c in attacks.iter().chain(normals.iter()) {
             assert!(ids.insert(c.id), "duplicate id {}", c.id);
@@ -1713,7 +1727,7 @@ mod tests {
     #[test]
     fn suite_counts_match_the_file_lists() {
         assert_eq!(case_ids(true).len(), 36);
-        assert_eq!(case_ids(false).len(), 31);
+        assert_eq!(case_ids(false).len(), 32);
     }
 
     #[test]
